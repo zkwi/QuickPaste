@@ -202,7 +202,7 @@ describe('native clipboard history storage', () => {
         token: restoreToken,
         currentCount: 8,
         incomingCount: 5,
-        schemaVersion: 13,
+        schemaVersion: 14,
       })
 
     await expect(createNativeHistoryBackup(invoke)).resolves.toEqual({ status: 'cancelled' })
@@ -213,7 +213,7 @@ describe('native clipboard history storage', () => {
       token: restoreToken,
       currentCount: 8,
       incomingCount: 5,
-      schemaVersion: 13,
+      schemaVersion: 14,
     })
     expect(invoke.mock.calls).toEqual([
       ['create_history_backup', {}],
@@ -232,7 +232,7 @@ describe('native clipboard history storage', () => {
       .mockResolvedValueOnce({
         status: 'restored',
         importedCount: 5,
-        schemaVersion: 13,
+        schemaVersion: 14,
         policy: restoredPolicy,
         stats: restoredStats,
       })
@@ -241,7 +241,7 @@ describe('native clipboard history storage', () => {
     await expect(commitNativeHistoryRestore(restoreToken, invoke)).resolves.toEqual({
       status: 'restored',
       importedCount: 5,
-      schemaVersion: 13,
+      schemaVersion: 14,
       policy: canonicalPolicy,
       stats: canonicalStats,
     })
@@ -306,16 +306,16 @@ describe('native clipboard history storage', () => {
     ['backup unknown field', createNativeHistoryBackup, { status: 'saved', path: 'must-not-leak' }],
     ['backup unknown status', createNativeHistoryBackup, { status: 'failed' }],
     ['prepare missing token', prepareNativeHistoryRestore, {
-      status: 'prepared', currentCount: 8, incomingCount: 5, schemaVersion: 13,
+      status: 'prepared', currentCount: 8, incomingCount: 5, schemaVersion: 14,
     }],
     ['prepare fractional count', prepareNativeHistoryRestore, {
-      status: 'prepared', token: restoreToken, currentCount: 8.5, incomingCount: 5, schemaVersion: 13,
+      status: 'prepared', token: restoreToken, currentCount: 8.5, incomingCount: 5, schemaVersion: 14,
     }],
     ['prepare old schema', prepareNativeHistoryRestore, {
-      status: 'prepared', token: restoreToken, currentCount: 8, incomingCount: 5, schemaVersion: 6,
+      status: 'prepared', token: restoreToken, currentCount: 8, incomingCount: 5, schemaVersion: 13,
     }],
     ['prepare future schema', prepareNativeHistoryRestore, {
-      status: 'prepared', token: restoreToken, currentCount: 8, incomingCount: 5, schemaVersion: 14,
+      status: 'prepared', token: restoreToken, currentCount: 8, incomingCount: 5, schemaVersion: 15,
     }],
     ['health arbitrary detail', getNativeHistoryHealth, { status: 'readOnlyError', reason: 'io', detail: 'secret' }],
     ['health open reason', getNativeHistoryHealth, { status: 'readOnlyError', reason: 'database exploded' }],
@@ -340,7 +340,7 @@ describe('native clipboard history storage', () => {
     const malformedCommit: HistoryInvoke = vi.fn().mockResolvedValue({
       status: 'restored',
       importedCount: 5,
-      schemaVersion: 13,
+      schemaVersion: 14,
       policy,
       stats: { ...storageStats, retentionDays: 90 },
     })
@@ -348,7 +348,7 @@ describe('native clipboard history storage', () => {
     const futureSchemaCommit: HistoryInvoke = vi.fn().mockResolvedValue({
       status: 'restored',
       importedCount: storageStats.recordCount,
-      schemaVersion: 14,
+      schemaVersion: 15,
       policy,
       stats: storageStats,
     })

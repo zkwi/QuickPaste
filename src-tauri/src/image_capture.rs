@@ -54,11 +54,12 @@ fn read_single_image(package: &FormatPackage) -> Option<ClipboardSnapshot> {
     if bytes.len() > max {
         return None;
     }
-    let mut reader = ImageReader::new(Cursor::new(bytes))
+    let mut reader = ImageReader::new(Cursor::new(&bytes))
         .with_guessed_format()
         .ok()?;
+    let format = reader.format();
     if !matches!(
-        reader.format(),
+        format,
         Some(ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Bmp)
     ) {
         return None;
@@ -81,10 +82,12 @@ fn read_single_image(package: &FormatPackage) -> Option<ClipboardSnapshot> {
         return None;
     }
     let image = DynamicImage::from_decoder(decoder).ok()?.to_rgba8();
+    let png_bytes = (format == Some(ImageFormat::Png)).then_some(bytes);
     Some(ClipboardSnapshot::Image {
         width: width as usize,
         height: height as usize,
         bytes: image.into_raw(),
+        png_bytes,
         omitted_formats: package
             .omitted_formats
             .iter()

@@ -115,7 +115,7 @@ function cancelDraft() {
 
 function handleEditorKeydown(event: KeyboardEvent) {
   event.stopPropagation()
-  if (event.isComposing || isComposing.value || props.busy) return
+  if (event.isComposing || event.keyCode === 229 || isComposing.value || props.busy) return
   if (event.key === 'Escape') {
     event.preventDefault()
     cancelDraft()
@@ -164,6 +164,8 @@ onBeforeUnmount(() => {
     :aria-busy="busy"
     @compositionstart="isComposing = true"
     @compositionend="isComposing = false"
+    @compositioncancel="isComposing = false"
+    @blur.capture="isComposing = false"
     @keydown="handleEditorKeydown"
   >
     <form class="snippet-editor" @submit.prevent="saveDraft">

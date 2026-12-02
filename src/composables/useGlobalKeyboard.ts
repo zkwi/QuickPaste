@@ -13,6 +13,7 @@ export interface GlobalKeyboardState {
   collectionDeleteOpen: boolean
   permanentSnippetDeleteOpen: boolean
   snippetEditorOpen: boolean
+  managerBulkDeleteOpen: boolean
   shortcutRecording: boolean
   isComposing: boolean
   onboardingStep: number
@@ -25,13 +26,17 @@ export interface GlobalKeyboardState {
   managerQuery: string
   query: string
   quickSourceFilter: string
+  sourceFragmentActive: boolean
   activeFilter: ClipKindFilter
   captureAvailability: 'starting' | 'available' | 'unavailable'
   searchInput: HTMLInputElement | null
+  managerSearchInput: HTMLInputElement | null
   sourceSuggestions: string[]
   sourceSuggestionIndex: number
   visibleItems: ClipboardItem[]
   selectedClip: ClipboardItem | null
+  hasPendingSearch: boolean
+  canUndoDelete: boolean
 }
 
 export interface GlobalKeyboardActions {
@@ -41,6 +46,7 @@ export interface GlobalKeyboardActions {
   closeDeleteCollection: () => void
   closeDeletePermanentSnippet: () => void
   closeSnippetEditor: () => void
+  closeManagerBulkDelete: () => void
   cancelShortcutRecording: (announce?: boolean) => void
   applyRecordedShortcut: (shortcut: string) => Promise<void>
   finishOnboarding: () => void
@@ -52,8 +58,10 @@ export interface GlobalKeyboardActions {
   clearManagerSelection: () => void
   clearManagerSearch: () => void
   returnToQuickPanel: () => Promise<void>
+  clearQuickSourceFragment: () => void
   clearSearchAndFocus: (resetFilter?: boolean) => void
   performWindowClose: () => void
+  undoDelete: () => void
   toggleCapturePaused: () => void
   openLibrary: () => void
   selectLibraryAll: () => void
@@ -63,7 +71,8 @@ export interface GlobalKeyboardActions {
   moveSourceSuggestion: (direction: number) => void
   selectSourceSuggestion: (source: string) => void
   clearQuickSourceFilter: () => void
-  pasteClip: (clip: ClipboardItem) => void
+  pasteSelectedClip: () => void
+  pasteDirectClip: (index: number) => void
   copyClip: (clip: ClipboardItem) => void
   copyPreviewClip: () => void
   deleteClip: (id: string) => void
@@ -75,6 +84,10 @@ export interface GlobalKeyboardActions {
 const PAGE_NAVIGATION_STEP = 5
 const DIRECT_PASTE_ITEM_COUNT = 10
 
+function isImeComposing(event: KeyboardEvent, composing: boolean): boolean {
+  return event.isComposing || event.keyCode === 229 || composing
+}
+
 export function useGlobalKeyboard(
   getState: () => GlobalKeyboardState,
   actions: GlobalKeyboardActions,
@@ -82,7 +95,7 @@ export function useGlobalKeyboard(
   function handleKeydown(event: KeyboardEvent) {
     const state = getState()
     if (state.modalOverlayOpen) {
-      if (event.key === 'Escape' && !event.isComposing && !state.isComposing) {
+      if (event.key === 'Escape' && !isImeComposing(event, state.isComposing)) {
         event.preventDefault()
         if (state.pendingRetentionChange) actions.closeRetentionChange()
         else if (state.clearHistoryOpen) actions.closeClearHistory()
@@ -90,6 +103,7 @@ export function useGlobalKeyboard(
         else if (state.collectionDeleteOpen) actions.closeDeleteCollection()
         else if (state.permanentSnippetDeleteOpen) actions.closeDeletePermanentSnippet()
         else if (state.snippetEditorOpen) actions.closeSnippetEditor()
+        else if (state.managerBulkDeleteOpen) actions.closeManagerBulkDelete()
       }
       return
     }
@@ -106,7 +120,7 @@ export function useGlobalKeyboard(
       return
     }
 
-    if (event.isComposing || state.isComposing) {
+    if (isImeComposing(event, state.isComposing)) {
       if (event.key === ' ' && state.previewId) event.preventDefault()
       return
     }
@@ -145,6 +159,9 @@ export function useGlobalKeyboard(
         else if (state.librarySection !== 'settings' && state.managerSelectedCount > 0) actions.clearManagerSelection()
         else if (state.librarySection !== 'settings' && state.managerQuery) actions.clearManagerSearch()
         else void actions.returnToQuickPanel()
+      } else if (!event.shiftKey && state.sourceFragmentActive) {
+        event.preventDefault()
+        actions.clearQuickSourceFragment()
       } else if (!event.shiftKey && (state.query || state.quickSourceFilter || state.activeFilter !== 'all')) {
         event.preventDefault()
         actions.clearSearchAndFocus(true)
@@ -153,6 +170,27 @@ export function useGlobalKeyboard(
         actions.performWindowClose()
       }
       return
+    }
+
+    if (state.canUndoDelete
+      && !state.previewId
+      && event.ctrlKey
+      && !event.altKey
+      && !event.shiftKey
+      && !event.metaKey
+      && event.key.toLocaleLowerCase() === 'z') {
+      const target = event.target instanceof HTMLElement ? event.target : null
+      const isEmptyQuickSearch = state.currentView === 'quick'
+        && target === state.searchInput
+        && !state.query
+      const isEmptyManagerSearch = state.currentView === 'library'
+        && target === state.managerSearchInput
+        && !state.managerQuery
+      if (!actions.preservesNativeManagerSelectionKeys(target) || isEmptyQuickSearch || isEmptyManagerSearch) {
+        event.preventDefault()
+        if (!event.repeat) actions.undoDelete()
+        return
+      }
     }
 
     if (event.ctrlKey && !event.altKey && !event.shiftKey && event.key.toLocaleLowerCase() === 'p') {
@@ -171,15 +209,26 @@ export function useGlobalKeyboard(
       return
     }
 
-    if (state.currentView === 'quick' && event.ctrlKey && event.key.toLocaleLowerCase() === 'k') {
+    if (state.currentView === 'quick'
+      && event.ctrlKey
+      && !event.altKey
+      && !event.shiftKey
+      && !event.metaKey
+      && ['f', 'k'].includes(event.key.toLocaleLowerCase())) {
       event.preventDefault()
-      nextTick(() => state.searchInput?.focus())
+      nextTick(() => {
+        state.searchInput?.focus()
+        state.searchInput?.select()
+      })
       return
     }
 
     if (state.currentView === 'library'
       && state.librarySection !== 'settings'
       && event.ctrlKey
+      && !event.altKey
+      && !event.shiftKey
+      && !event.metaKey
       && ['f', 'k'].includes(event.key.toLocaleLowerCase())) {
       event.preventDefault()
       actions.focusManagerSearch()
@@ -243,7 +292,8 @@ export function useGlobalKeyboard(
         actions.moveSourceSuggestion(event.key === 'ArrowDown' ? 1 : -1)
         return
       }
-      if (event.key === 'Enter') {
+      if (event.key === 'Enter'
+        || (event.key === 'Tab' && !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey)) {
         event.preventDefault()
         const source = state.sourceSuggestions[state.sourceSuggestionIndex]
         if (source) actions.selectSourceSuggestion(source)
@@ -258,11 +308,12 @@ export function useGlobalKeyboard(
     }
 
     const hasExactDirectPasteModifier = event.altKey !== event.ctrlKey && !event.shiftKey && !event.metaKey
-    if (hasExactDirectPasteModifier && /^[0-9]$/.test(event.key)) {
+    if (!state.previewId && hasExactDirectPasteModifier && /^[0-9]$/.test(event.key)) {
       event.preventDefault()
       const directIndex = event.key === '0' ? DIRECT_PASTE_ITEM_COUNT - 1 : Number(event.key) - 1
-      const clip = state.visibleItems[directIndex]
-      if (clip) actions.pasteClip(clip)
+      if (state.hasPendingSearch || state.visibleItems[directIndex]) {
+        actions.pasteDirectClip(directIndex)
+      }
       return
     }
 
@@ -281,9 +332,9 @@ export function useGlobalKeyboard(
       actions.selectIndexWithKeyboard(event.key === 'Home' ? 0 : state.visibleItems.length - 1, true)
       return
     }
-    if (isResultNavigationTarget && event.key === 'Enter' && state.selectedClip) {
+    if (isResultNavigationTarget && event.key === 'Enter' && (state.selectedClip || state.hasPendingSearch)) {
       event.preventDefault()
-      actions.pasteClip(state.selectedClip)
+      actions.pasteSelectedClip()
       return
     }
     if (plainSpace && state.selectedClip && (resultPrimary || (isSearchTarget && !state.query))) {

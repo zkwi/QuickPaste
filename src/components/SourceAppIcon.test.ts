@@ -27,9 +27,10 @@ describe('SourceAppIcon', () => {
     expect(wrapper.find('img').exists()).toBe(false)
     expect(wrapper.get('[data-testid="source-app-icon-fallback"]').text()).toBe('🧪')
     expect(wrapper.get('.source-app-icon').attributes('style')).toContain('--source-app-icon-fallback-color: #337c74')
+    expect(wrapper.get('.source-app-icon').attributes('style')).toContain('--source-app-icon-fallback-text: #fff')
   })
 
-  it('keeps a combined emoji grapheme intact in the fallback', () => {
+  it('keeps a combined emoji grapheme intact in the fallback and defers theme text contrast when no custom color is passed', () => {
     const wrapper = mount(SourceAppIcon, {
       props: {
         source: '  👩🏽‍💻 Studio',
@@ -37,6 +38,7 @@ describe('SourceAppIcon', () => {
     })
 
     expect(wrapper.get('[data-testid="source-app-icon-fallback"]').text()).toBe('👩🏽‍💻')
+    expect(wrapper.get('.source-app-icon').attributes('style')).toBeUndefined()
   })
 
   it('falls back after an icon fails to load', async () => {

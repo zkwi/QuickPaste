@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, ref } from 'vue'
+import { nextTick, onBeforeUnmount, ref } from 'vue'
 import { translate, type Locale } from '../i18n'
 import type { BatchAction, Collection, ManagerSelectionState } from '../domain/collections'
 
@@ -12,11 +12,13 @@ const props = defineProps<{
   errorMessage: string
   includesPinned: boolean
   includesPermanent: boolean
+  teleportTo?: HTMLElement | null
 }>()
 
 const emit = defineEmits<{
   'select-all': []
   'clear-selection': []
+  'confirmation-open-change': [open: boolean]
   apply: [action: BatchAction]
 }>()
 
@@ -29,6 +31,21 @@ const deleteComposing = ref(false)
 const deleteButton = ref<HTMLButtonElement | null>(null)
 const cancelDeleteButton = ref<HTMLButtonElement | null>(null)
 const confirmDeleteButton = ref<HTMLButtonElement | null>(null)
+
+function setDeleteConfirmationOpen(open: boolean) {
+  if (deleteConfirmationOpen.value === open) return
+  deleteConfirmationOpen.value = open
+  if (!open) deleteComposing.value = false
+  emit('confirmation-open-change', open)
+}
+
+onBeforeUnmount(() => {
+  if (deleteConfirmationOpen.value) {
+    deleteConfirmationOpen.value = false
+    deleteComposing.value = false
+    emit('confirmation-open-change', false)
+  }
+})
 
 function toggleAll() {
   if (props.busy) return
@@ -56,14 +73,14 @@ function setPinned(pinned: boolean) {
 
 async function openDeleteConfirmation() {
   if (props.busy || props.selectedCount === 0) return
-  deleteConfirmationOpen.value = true
+  setDeleteConfirmationOpen(true)
   await nextTick()
   confirmDeleteButton.value?.focus()
 }
 
 async function closeDeleteConfirmation() {
   if (props.busy) return
-  deleteConfirmationOpen.value = false
+  setDeleteConfirmationOpen(false)
   await nextTick()
   deleteButton.value?.focus()
 }
@@ -75,7 +92,7 @@ function confirmDelete() {
 
 function handleConfirmationKeydown(event: KeyboardEvent) {
   event.stopPropagation()
-  if (event.isComposing || deleteComposing.value) return
+  if (event.isComposing || event.keyCode === 229 || deleteComposing.value) return
   if (props.busy) return
   if (event.key === 'Escape') {
     event.preventDefault()
@@ -94,6 +111,8 @@ function handleConfirmationKeydown(event: KeyboardEvent) {
     cancel.focus()
   }
 }
+
+defineExpose({ closeDeleteConfirmation })
 </script>
 
 <template>
@@ -137,56 +156,70 @@ function handleConfirmationKeydown(event: KeyboardEvent) {
       <button ref="deleteButton" class="manager-bulk-delete" data-testid="manager-delete" type="button" :aria-label="t('managerDeleteSelected')" :disabled="busy || selectedCount === 0" @click="openDeleteConfirmation">{{ t('deleteClip') }}</button>
     </div>
 
-    <div
-      v-if="deleteConfirmationOpen"
-      class="manager-bulk-confirmation-backdrop"
-      data-testid="manager-delete-confirmation"
-      role="alertdialog"
-      aria-modal="true"
-      aria-labelledby="manager-delete-title"
-      aria-describedby="manager-delete-description"
-      @compositionstart="deleteComposing = true"
-      @compositionend="deleteComposing = false"
-      @keydown="handleConfirmationKeydown"
-    >
-      <section class="manager-bulk-confirmation">
-        <h2 id="manager-delete-title">{{ t('managerDeleteTitle') }}</h2>
-        <p id="manager-delete-description">
-          {{ t('managerDeleteDescription', { count: selectedCount }) }}
-        </p>
-        <p v-if="includesPinned && includesPermanent" class="manager-bulk-protected-warning">
-          {{ t('managerDeleteProtectedWarning') }}
-        </p>
-        <p v-else-if="includesPinned" class="manager-bulk-protected-warning">
-          {{ t('managerDeletePinnedWarning') }}
-        </p>
-        <p v-else-if="includesPermanent" class="manager-bulk-protected-warning">
-          {{ t('managerDeletePermanentWarning') }}
-        </p>
-        <div class="manager-bulk-confirmation-actions">
-          <button
-            ref="cancelDeleteButton"
-            data-testid="manager-cancel-delete"
-            type="button"
-            :disabled="busy"
-            @click="closeDeleteConfirmation"
+    <Teleport :to="teleportTo ?? 'body'" :disabled="!teleportTo">
+      <div
+        v-if="deleteConfirmationOpen"
+        class="manager-bulk-confirmation-backdrop"
+        data-testid="manager-delete-confirmation"
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby="manager-delete-title"
+        aria-describedby="manager-delete-description"
+        @click.self="closeDeleteConfirmation"
+        @compositionstart="deleteComposing = true"
+        @compositionend="deleteComposing = false"
+        @compositioncancel="deleteComposing = false"
+        @blur.capture="deleteComposing = false"
+        @keydown="handleConfirmationKeydown"
+      >
+        <section class="manager-bulk-confirmation">
+          <h2 id="manager-delete-title">{{ t('managerDeleteTitle') }}</h2>
+          <p id="manager-delete-description">
+            {{ t('managerDeleteDescription', { count: selectedCount }) }}
+          </p>
+          <p v-if="includesPinned && includesPermanent" class="manager-bulk-protected-warning">
+            {{ t('managerDeleteProtectedWarning') }}
+          </p>
+          <p v-else-if="includesPinned" class="manager-bulk-protected-warning">
+            {{ t('managerDeletePinnedWarning') }}
+          </p>
+          <p v-else-if="includesPermanent" class="manager-bulk-protected-warning">
+            {{ t('managerDeletePermanentWarning') }}
+          </p>
+          <div class="manager-bulk-confirmation-actions">
+            <button
+              ref="cancelDeleteButton"
+              data-testid="manager-cancel-delete"
+              type="button"
+              :disabled="busy"
+              @click="closeDeleteConfirmation"
+            >
+              {{ t('cancel') }}
+            </button>
+            <button
+              ref="confirmDeleteButton"
+              data-testid="manager-confirm-delete"
+              type="button"
+              :disabled="busy || deleteComposing"
+              @click="confirmDelete"
+            >
+              {{ t('managerConfirmDelete') }}
+            </button>
+          </div>
+          <p
+            v-if="errorMessage"
+            class="manager-bulk-error"
+            data-testid="manager-bulk-error"
+            role="alert"
+            aria-live="assertive"
           >
-            {{ t('cancel') }}
-          </button>
-          <button
-            ref="confirmDeleteButton"
-            data-testid="manager-confirm-delete"
-            type="button"
-            :disabled="busy || deleteComposing"
-            @click="confirmDelete"
-          >
-            {{ t('managerConfirmDelete') }}
-          </button>
-        </div>
-      </section>
-    </div>
+            {{ errorMessage }}
+          </p>
+        </section>
+      </div>
+    </Teleport>
     <p
-      v-if="errorMessage"
+      v-if="errorMessage && !deleteConfirmationOpen"
       class="manager-bulk-error"
       data-testid="manager-bulk-error"
       role="alert"

@@ -210,6 +210,12 @@ describe('StorageManager', () => {
     const confirm = wrapper.get<HTMLButtonElement>('[data-testid="storage-commit-restore"]')
     expect(document.activeElement).toBe(confirm.element)
 
+    const confirmation = wrapper.get('[data-testid="storage-restore-confirmation"]')
+    await confirmation.trigger('compositionstart')
+    expect(confirm.element.disabled).toBe(true)
+    await confirmation.trigger('compositioncancel')
+    expect(confirm.element.disabled).toBe(false)
+
     await wrapper.get('[data-testid="storage-discard-restore"]').trigger('click')
     expect(document.activeElement).toBe(wrapper.get('[data-testid="storage-prepare-restore"]').element)
     wrapper.unmount()

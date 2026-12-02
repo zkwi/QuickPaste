@@ -32,24 +32,30 @@ pub mod history_benchmark {
     }
 }
 
+#[cfg(any(test, not(target_os = "windows")))]
+use std::borrow::Cow;
 use std::{
-    borrow::Cow,
     collections::{hash_map::DefaultHasher, HashMap, VecDeque},
     fs,
     hash::{Hash, Hasher},
     io::Cursor,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering},
         Arc, Mutex, OnceLock, RwLock, Weak,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use arboard::{Clipboard, Error as ClipboardError, ImageData};
+#[cfg(any(test, not(target_os = "windows")))]
+use arboard::ImageData;
+use arboard::{Clipboard, Error as ClipboardError};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use image::{DynamicImage, ImageFormat, ImageReader, RgbaImage};
+use image::{
+    codecs::png::{CompressionType as PngCompressionType, FilterType as PngFilterType, PngEncoder},
+    ImageEncoder, ImageFormat, ImageReader, RgbaImage,
+};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tauri::{
@@ -82,6 +88,7 @@ const ELEVATED_REQUEST_MAX_BYTES: usize = 256;
 const ELEVATED_HELPER_PROTOCOL_FLAG: &str = "--mypaste-elevated-paste";
 const ELEVATED_PIPE_NAMESPACE: &str = "MyPaste.ElevatedPaste";
 const MODIFIER_RELEASE_TIMEOUT: Duration = Duration::from_millis(1500);
+const MODIFIER_RECHECK_TIMEOUT: Duration = Duration::from_millis(300);
 const FOREGROUND_ACTIVATION_ATTEMPTS: usize = 50;
 const FOREGROUND_ACTIVATION_RETRY_DELAY: Duration = Duration::from_millis(10);
 const TARGET_ACTIVATION_SETTLE_DELAY: Duration = Duration::from_millis(100);
@@ -91,8 +98,13 @@ const CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(350);
 const CLIPBOARD_WRITE_ATTEMPTS: usize = 6;
 const CLIPBOARD_WRITE_RETRY_DELAY: Duration = Duration::from_millis(20);
 static CLIPBOARD_ACCESS: Mutex<()> = Mutex::new(());
-const CLIPBOARD_READ_ATTEMPTS: usize = 4;
-const CLIPBOARD_READ_RETRY_DELAY: Duration = Duration::from_millis(40);
+static PASTE_OPERATION: Mutex<()> = Mutex::new(());
+const CLIPBOARD_READ_RETRY_DELAYS: [Duration; 4] = [
+    Duration::from_millis(15),
+    Duration::from_millis(30),
+    Duration::from_millis(60),
+    Duration::from_millis(100),
+];
 const CLIPBOARD_READ_BACKOFF: [Duration; 3] = [
     Duration::from_millis(800),
     Duration::from_secs(2),
@@ -104,6 +116,7 @@ const QUICK_PANEL_VISIBLE_GAP_DIP: f64 = 12.0;
 const QUICK_PANEL_COMPACT_SIZE_DIP: ScreenSize = ScreenSize::new(640, 440);
 const LIBRARY_MIN_SIZE_DIP: ScreenSize = ScreenSize::new(640, 440);
 const QUIT_FALLBACK_TIMEOUT: Duration = Duration::from_secs(4);
+const TRAY_CLICK_AFTER_AUTO_HIDE_DEBOUNCE: Duration = Duration::from_millis(250);
 static QUIT_REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 #[cfg(target_os = "windows")]
 static ELEVATED_HELPER_BUSY: AtomicBool = AtomicBool::new(false);
@@ -237,6 +250,36 @@ impl Drop for QrRuntimePermit {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
     }
+}
+
+#[derive(Clone, Default)]
+struct LastQuickPanelAutoHide(Arc<Mutex<Option<Instant>>>);
+
+impl LastQuickPanelAutoHide {
+    fn record(&self, at: Instant) {
+        if let Ok(mut last) = self.0.lock() {
+            *last = Some(at);
+        }
+    }
+
+    fn take_if_recent(&self, now: Instant) -> bool {
+        let Ok(mut last) = self.0.lock() else {
+            return false;
+        };
+        let suppressed = tray_click_suppressed_by_recent_auto_hide(*last, now);
+        if suppressed {
+            *last = None;
+        }
+        suppressed
+    }
+}
+
+fn tray_click_suppressed_by_recent_auto_hide(
+    last_auto_hidden_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    last_auto_hidden_at
+        .is_some_and(|at| now.saturating_duration_since(at) < TRAY_CLICK_AFTER_AUTO_HIDE_DEBOUNCE)
 }
 
 #[derive(Clone, Default)]
@@ -1189,6 +1232,7 @@ enum ClipboardSnapshot {
         width: usize,
         height: usize,
         bytes: Vec<u8>,
+        png_bytes: Option<Vec<u8>>,
         omitted_formats: Vec<clipboard_formats::ClipboardFormatKind>,
     },
 }
@@ -1437,6 +1481,7 @@ fn read_clipboard_snapshot(clipboard: &mut Clipboard) -> ClipboardReadAttempt<Cl
                     width: image.width,
                     height: image.height,
                     bytes: image.bytes.into_owned(),
+                    png_bytes: None,
                     omitted_formats: Vec::new(),
                 },
                 sequence: None,
@@ -1474,6 +1519,7 @@ fn complete_windows_image_fallback(
                     width,
                     height,
                     bytes,
+                    png_bytes,
                     ..
                 },
             ..
@@ -1497,6 +1543,7 @@ fn complete_windows_image_fallback(
                         width,
                         height,
                         bytes,
+                        png_bytes,
                         omitted_formats: package.omitted_formats,
                     },
                     sequence: after_image,
@@ -1523,6 +1570,70 @@ fn clipboard_package_allows_image_fallback(package: &clipboard_formats::FormatPa
 }
 
 #[cfg(target_os = "windows")]
+enum NativePngFallbackOutcome {
+    Done(ClipboardReadAttempt<ClipboardSnapshot>),
+    FallbackToArboard(clipboard_formats::FormatPackage),
+}
+
+#[cfg(target_os = "windows")]
+fn complete_windows_native_png_read(
+    mut package: clipboard_formats::FormatPackage,
+    image_before: Option<u64>,
+    png_read: clipboard_formats::WindowsClipboardPngRead,
+    after_image: impl FnOnce() -> Option<u64>,
+) -> NativePngFallbackOutcome {
+    match png_read {
+        clipboard_formats::WindowsClipboardPngRead::Captured { png, sequence } => {
+            if sequence != image_before {
+                diagnostics::clipboard_failure("sequence-changed");
+                return NativePngFallbackOutcome::Done(ClipboardReadAttempt::Retryable);
+            }
+            match decode_clipboard_png_bytes(&png) {
+                Ok((width, height, rgba_bytes)) => {
+                    let image = ClipboardReadAttempt::Captured {
+                        snapshot: ClipboardSnapshot::Image {
+                            width,
+                            height,
+                            bytes: rgba_bytes,
+                            png_bytes: Some(png),
+                            omitted_formats: Vec::new(),
+                        },
+                        sequence,
+                    };
+                    NativePngFallbackOutcome::Done(complete_windows_image_fallback(
+                        package,
+                        image_before,
+                        image,
+                        after_image(),
+                    ))
+                }
+                Err(_) => {
+                    // 原生 PNG 已存在但损坏或超过 64 MiB/像素上限时直接忽略，不得回退到无解码限制的 arboard。
+                    if !package
+                        .omitted_formats
+                        .contains(&clipboard_formats::ClipboardFormatKind::Image)
+                    {
+                        package
+                            .omitted_formats
+                            .push(clipboard_formats::ClipboardFormatKind::Image);
+                    }
+                    NativePngFallbackOutcome::Done(ClipboardReadAttempt::Ignored {
+                        package,
+                        sequence: image_before,
+                    })
+                }
+            }
+        }
+        clipboard_formats::WindowsClipboardPngRead::Retryable => {
+            NativePngFallbackOutcome::Done(ClipboardReadAttempt::Retryable)
+        }
+        clipboard_formats::WindowsClipboardPngRead::Absent => {
+            NativePngFallbackOutcome::FallbackToArboard(package)
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn read_clipboard_snapshot(clipboard: &mut Clipboard) -> ClipboardReadAttempt<ClipboardSnapshot> {
     let (omitted_package, image_before) = match clipboard_formats::read_format_package() {
         clipboard_formats::PackageReadOutcome::Captured { package, sequence } => {
@@ -1545,7 +1656,18 @@ fn read_clipboard_snapshot(clipboard: &mut Clipboard) -> ClipboardReadAttempt<Cl
         }
     };
 
-    // clipboard-win guard 已由 read_format_package 释放，此处才允许 arboard 图片 fallback。
+    // clipboard-win guard 已由 read_format_package 释放；优先直读原生 PNG 避免二次编码。
+    let omitted_package = match complete_windows_native_png_read(
+        omitted_package,
+        image_before,
+        clipboard_formats::read_windows_clipboard_png(),
+        clipboard_sequence,
+    ) {
+        NativePngFallbackOutcome::Done(attempt) => return attempt,
+        NativePngFallbackOutcome::FallbackToArboard(package) => package,
+    };
+
+    // 仅当原生 PNG 格式不存在时，回退至 arboard（CF_DIBV5 / DIB）。
     let image = match clipboard.get_image() {
         Ok(image)
             if clipboard_formats::clipboard_rgba_layout_is_safe(
@@ -1559,6 +1681,7 @@ fn read_clipboard_snapshot(clipboard: &mut Clipboard) -> ClipboardReadAttempt<Cl
                     width: image.width,
                     height: image.height,
                     bytes: image.bytes.into_owned(),
+                    png_bytes: None,
                     omitted_formats: Vec::new(),
                 },
                 sequence: None,
@@ -1581,11 +1704,24 @@ fn read_clipboard_snapshot(clipboard: &mut Clipboard) -> ClipboardReadAttempt<Cl
     complete_windows_image_fallback(omitted_package, image_before, image, after_image)
 }
 
+#[cfg(test)]
 fn retry_clipboard_snapshot_read<T>(
     attempts: usize,
     delay: Duration,
+    read: impl FnMut() -> ClipboardReadAttempt<T>,
+) -> ClipboardReadOutcome<T> {
+    if attempts == 0 {
+        return ClipboardReadOutcome::Exhausted;
+    }
+    let delays = vec![delay; attempts - 1];
+    retry_clipboard_snapshot_read_with_delays(&delays, read)
+}
+
+fn retry_clipboard_snapshot_read_with_delays<T>(
+    delays: &[Duration],
     mut read: impl FnMut() -> ClipboardReadAttempt<T>,
 ) -> ClipboardReadOutcome<T> {
+    let attempts = delays.len() + 1;
     for attempt in 0..attempts {
         match read() {
             ClipboardReadAttempt::Captured { snapshot, sequence } => {
@@ -1595,13 +1731,83 @@ fn retry_clipboard_snapshot_read<T>(
                 return ClipboardReadOutcome::Ignored { package, sequence };
             }
             ClipboardReadAttempt::Retryable => {
-                if attempt + 1 < attempts && !delay.is_zero() {
-                    thread::sleep(delay);
+                if let Some(&delay) = delays.get(attempt) {
+                    if !delay.is_zero() {
+                        thread::sleep(delay);
+                    }
                 }
             }
         }
     }
     ClipboardReadOutcome::Exhausted
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ClipboardExhaustionOutcome {
+    Superseded,
+    RetryScheduled,
+    Dropped,
+}
+
+impl ClipboardExhaustionOutcome {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Superseded => "superseded",
+            Self::RetryScheduled => "retry_scheduled",
+            Self::Dropped => "dropped",
+        }
+    }
+
+    fn should_log(self, throttle: &mut diagnostics::WarningThrottle, now: Instant) -> bool {
+        match self {
+            // 真正丢弃当前序号时绕过瞬态重试节流，避免线上静默吞掉丢包信号。
+            Self::Dropped => true,
+            Self::Superseded | Self::RetryScheduled => throttle.should_log(now),
+        }
+    }
+}
+
+struct ClipboardExhaustionResolution {
+    outcome: ClipboardExhaustionOutcome,
+    next_backoff: Option<ClipboardReadBackoff>,
+    retired_sequence: Option<u64>,
+    record_retry_exhausted: bool,
+}
+
+fn resolve_clipboard_exhaustion(
+    previous_backoff: Option<ClipboardReadBackoff>,
+    sequence: Option<u64>,
+    observed: Option<u64>,
+    reason: &str,
+    now: Instant,
+) -> ClipboardExhaustionResolution {
+    if sequence.is_some() && observed.is_some() && sequence != observed {
+        // 一轮中序号已变，不能把旧内容的失败归给新内容。
+        return ClipboardExhaustionResolution {
+            outcome: ClipboardExhaustionOutcome::Superseded,
+            next_backoff: None,
+            retired_sequence: None,
+            record_retry_exhausted: previous_backoff.is_some(),
+        };
+    }
+
+    let stable = sequence.filter(|_| sequence == observed);
+    let next_backoff = ClipboardReadBackoff::after_failure(previous_backoff, stable, reason, now);
+    if next_backoff.is_some() {
+        ClipboardExhaustionResolution {
+            outcome: ClipboardExhaustionOutcome::RetryScheduled,
+            next_backoff,
+            retired_sequence: None,
+            record_retry_exhausted: false,
+        }
+    } else {
+        ClipboardExhaustionResolution {
+            outcome: ClipboardExhaustionOutcome::Dropped,
+            next_backoff: None,
+            retired_sequence: stable,
+            record_retry_exhausted: true,
+        }
+    }
 }
 
 fn committed_clipboard_sequence<T>(
@@ -1653,6 +1859,12 @@ impl ClipboardReadBackoff {
     fn is_waiting(&self, observed: Option<u64>, now: Instant) -> bool {
         (observed.is_none() || observed == self.sequence) && now < self.retry_at
     }
+
+    fn remaining_delay(&self, now: Instant) -> Duration {
+        self.retry_at
+            .saturating_duration_since(now)
+            .max(Duration::from_millis(10))
+    }
 }
 
 fn committed_capture_signature(
@@ -1684,17 +1896,19 @@ fn png_data_url(image: RgbaImage) -> Option<String> {
     ) {
         return None;
     }
-    let mut cursor = Cursor::new(Vec::new());
-    DynamicImage::ImageRgba8(image)
-        .write_to(&mut cursor, ImageFormat::Png)
+    let mut png = Vec::new();
+    PngEncoder::new_with_quality(&mut png, PngCompressionType::Fast, PngFilterType::Sub)
+        .write_image(
+            image.as_raw(),
+            image.width(),
+            image.height(),
+            image::ExtendedColorType::Rgba8,
+        )
         .ok()?;
-    if cursor.get_ref().len() > clipboard_formats::MAX_CLIPBOARD_IMAGE_SOURCE_BYTES {
+    if png.len() > clipboard_formats::MAX_CLIPBOARD_IMAGE_SOURCE_BYTES {
         return None;
     }
-    Some(format!(
-        "data:image/png;base64,{}",
-        STANDARD.encode(cursor.into_inner())
-    ))
+    Some(format!("data:image/png;base64,{}", STANDARD.encode(png)))
 }
 
 fn image_data_url(width: usize, height: usize, bytes: Vec<u8>) -> Option<String> {
@@ -1807,12 +2021,22 @@ fn snapshot_payload(
             width,
             height,
             bytes,
+            png_bytes,
             omitted_formats,
         } => {
             let image_hash = image_capture_hash(width, height, &bytes)?;
+            let content = match png_bytes {
+                Some(raw_png)
+                    if !raw_png.is_empty()
+                        && raw_png.len() <= clipboard_formats::MAX_CLIPBOARD_IMAGE_SOURCE_BYTES =>
+                {
+                    format!("data:image/png;base64,{}", STANDARD.encode(raw_png))
+                }
+                _ => image_data_url(width, height, bytes)?,
+            };
             Some(CapturedClipboardPayload {
                 kind: "image",
-                content: image_data_url(width, height, bytes)?,
+                content,
                 captured_at,
                 source_app: source_app.name,
                 source_app_icon: source_app.icon,
@@ -2127,6 +2351,44 @@ fn window_operation_result<T, E: std::fmt::Display>(
     result.map_err(|error| format!("{operation}: {error}"))
 }
 
+fn should_preposition_before_resize(
+    current: Option<(ScreenPoint, f64)>,
+    target: (ScreenPoint, f64),
+) -> bool {
+    current.is_some_and(|(current_pos, current_scale)| {
+        current_pos != target.0 || (current_scale - target.1).abs() > 0.001
+    })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WindowGeometryStep {
+    PreClearMinSize,
+    PrePosition,
+    PreSize,
+    SetMinSize,
+    SetSize,
+    SetPosition,
+}
+
+fn window_geometry_steps(cross_monitor: bool) -> &'static [WindowGeometryStep] {
+    if cross_monitor {
+        &[
+            WindowGeometryStep::PreClearMinSize,
+            WindowGeometryStep::PrePosition,
+            WindowGeometryStep::PreSize,
+            WindowGeometryStep::SetMinSize,
+            WindowGeometryStep::SetSize,
+            WindowGeometryStep::SetPosition,
+        ]
+    } else {
+        &[
+            WindowGeometryStep::SetMinSize,
+            WindowGeometryStep::SetSize,
+            WindowGeometryStep::SetPosition,
+        ]
+    }
+}
+
 fn set_window_mode_internal(
     app: &AppHandle,
     mode: WindowMode,
@@ -2191,25 +2453,48 @@ fn set_window_mode_internal(
     };
 
     window_operation_result("退出最大化状态", window.unmaximize())?;
-    window
-        .set_min_size(minimum_size.map(|minimum| {
-            Size::Physical(PhysicalSize::new(
-                minimum.width as u32,
-                minimum.height as u32,
-            ))
-        }))
-        .map_err(|error| error.to_string())?;
-    window
-        .set_size(Size::Physical(PhysicalSize::new(
-            width as u32,
-            height as u32,
-        )))
-        .map_err(|error| error.to_string())?;
-    window
-        .set_position(Position::Physical(PhysicalPosition::new(
-            position.x, position.y,
-        )))
-        .map_err(|error| error.to_string())?;
+    let current_monitor = window.current_monitor().ok().flatten().map(|current| {
+        let pos = current.position();
+        (ScreenPoint::new(pos.x, pos.y), current.scale_factor())
+    });
+    let target_monitor = (
+        ScreenPoint::new(monitor.position().x, monitor.position().y),
+        scale,
+    );
+    let cross_monitor = should_preposition_before_resize(current_monitor, target_monitor);
+    for step in window_geometry_steps(cross_monitor) {
+        match step {
+            WindowGeometryStep::PreClearMinSize => {
+                // 跨屏/跨 DPI 切换时先解除旧最小尺寸，再迁移并缩放到目标尺寸，确保大窗口切小屏也完整落入目标显示器提前触发 WM_DPICHANGED。
+                let _ = window.set_min_size(None::<Size>);
+            }
+            WindowGeometryStep::PrePosition | WindowGeometryStep::SetPosition => {
+                window
+                    .set_position(Position::Physical(PhysicalPosition::new(
+                        position.x, position.y,
+                    )))
+                    .map_err(|error| error.to_string())?;
+            }
+            WindowGeometryStep::PreSize | WindowGeometryStep::SetSize => {
+                window
+                    .set_size(Size::Physical(PhysicalSize::new(
+                        width as u32,
+                        height as u32,
+                    )))
+                    .map_err(|error| error.to_string())?;
+            }
+            WindowGeometryStep::SetMinSize => {
+                window
+                    .set_min_size(minimum_size.map(|minimum| {
+                        Size::Physical(PhysicalSize::new(
+                            minimum.width as u32,
+                            minimum.height as u32,
+                        ))
+                    }))
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+    }
     window
         .set_resizable(mode == WindowMode::Library)
         .map_err(|error| error.to_string())?;
@@ -2283,7 +2568,7 @@ fn process_image_path(process_id: u32) -> Option<PathBuf> {
     use windows::{
         core::PWSTR,
         Win32::{
-            Foundation::CloseHandle,
+            Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER},
             System::Threading::{
                 OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
                 PROCESS_QUERY_LIMITED_INFORMATION,
@@ -2297,32 +2582,75 @@ fn process_image_path(process_id: u32) -> Option<PathBuf> {
 
     let process =
         unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id) }.ok()?;
-    let mut path = vec![0_u16; 32_768];
-    let mut path_length = path.len() as u32;
-    let result = unsafe {
+    // 常规可执行路径远短于 512 UTF-16 单元，优先走栈缓冲避免每次 64 KiB 堆分配。
+    let mut stack_buf = [0_u16; 512];
+    let mut path_length = stack_buf.len() as u32;
+    let stack_result = unsafe {
         QueryFullProcessImageNameW(
             process,
             PROCESS_NAME_WIN32,
-            PWSTR(path.as_mut_ptr()),
+            PWSTR(stack_buf.as_mut_ptr()),
             &mut path_length,
         )
     };
+    let resolved = match stack_result {
+        Ok(()) => Some(PathBuf::from(OsString::from_wide(
+            &stack_buf[..path_length as usize],
+        ))),
+        Err(error) if error.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => {
+            let mut heap_buf = vec![0_u16; 32_768];
+            let mut heap_len = heap_buf.len() as u32;
+            unsafe {
+                QueryFullProcessImageNameW(
+                    process,
+                    PROCESS_NAME_WIN32,
+                    PWSTR(heap_buf.as_mut_ptr()),
+                    &mut heap_len,
+                )
+            }
+            .ok()
+            .map(|()| PathBuf::from(OsString::from_wide(&heap_buf[..heap_len as usize])))
+        }
+        Err(_) => None,
+    };
     let _ = unsafe { CloseHandle(process) };
-    result.ok()?;
-    path.truncate(path_length as usize);
-    Some(PathBuf::from(OsString::from_wide(&path)))
+    resolved
 }
 
-#[cfg(target_os = "windows")]
 fn executable_icon_cache_key(path: &Path) -> String {
-    let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let path = path.to_string_lossy().replace('/', "\\");
-    let path = if let Some(path) = path.strip_prefix("\\\\?\\UNC\\") {
-        format!("\\\\{path}")
+    let raw = path.to_string_lossy().replace('/', "\\");
+    let stripped = if let Some(unc) = raw.strip_prefix("\\\\?\\UNC\\") {
+        format!("\\\\{unc}")
+    } else if let Some(unc) = raw.strip_prefix("\\\\?\\unc\\") {
+        format!("\\\\{unc}")
     } else {
-        path.strip_prefix("\\\\?\\").unwrap_or(&path).to_owned()
+        raw.strip_prefix("\\\\?\\").unwrap_or(&raw).to_owned()
     };
-    path.to_lowercase()
+    let is_unc = stripped.starts_with("\\\\");
+    let mut normalized = String::with_capacity(stripped.len());
+    if is_unc {
+        normalized.push_str("\\\\");
+    }
+    let body = if is_unc { &stripped[2..] } else { &stripped };
+    let mut prev_sep = false;
+    for ch in body.chars() {
+        if ch == '\\' {
+            if !prev_sep {
+                normalized.push('\\');
+                prev_sep = true;
+            }
+        } else {
+            prev_sep = false;
+            for lower in ch.to_lowercase() {
+                normalized.push(lower);
+            }
+        }
+    }
+    // 保留盘符根目录尾斜杠（如 `c:\`），其他路径去掉多余尾斜杠。
+    while normalized.ends_with('\\') && normalized.len() > 3 && !(is_unc && normalized.len() <= 2) {
+        normalized.pop();
+    }
+    normalized
 }
 
 #[cfg(target_os = "windows")]
@@ -2423,13 +2751,16 @@ fn rgba_from_icon(
 }
 
 #[cfg(target_os = "windows")]
-fn extract_app_icon(path: &Path) -> Option<String> {
+fn extract_app_icon_in_current_sta(path: &Path) -> Option<String> {
     use windows::Win32::{
-        System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED},
+        System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        },
         UI::WindowsAndMessaging::DestroyIcon,
     };
 
-    let com_initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+    let com_initialized =
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }.is_ok();
     let icon = shell_high_resolution_icon(path);
     let result = icon.and_then(|icon| {
         let rgba = rgba_from_icon(icon);
@@ -2443,11 +2774,56 @@ fn extract_app_icon(path: &Path) -> Option<String> {
 }
 
 #[cfg(target_os = "windows")]
-fn app_icon_for_executable(path: &Path) -> Option<String> {
-    static CACHE: OnceLock<Mutex<AppIconCache>> = OnceLock::new();
+fn extract_app_icon(path: &Path) -> Option<String> {
+    use windows::Win32::{
+        Foundation::RPC_E_CHANGED_MODE,
+        System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        },
+        UI::WindowsAndMessaging::DestroyIcon,
+    };
 
+    // SHGetFileInfoW 需要 STA；若当前线程已初始化为 MTA 则切至独立 STA 线程提取。
+    let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+    if init == RPC_E_CHANGED_MODE {
+        let path = path.to_path_buf();
+        return thread::spawn(move || extract_app_icon_in_current_sta(&path))
+            .join()
+            .ok()
+            .flatten();
+    }
+    let com_initialized = init.is_ok();
+    let icon = shell_high_resolution_icon(path);
+    let result = icon.and_then(|icon| {
+        let rgba = rgba_from_icon(icon);
+        let _ = unsafe { DestroyIcon(icon) };
+        rgba.and_then(|(width, height, bytes)| app_icon_png_data_url(width, height, bytes))
+    });
+    if com_initialized {
+        unsafe { CoUninitialize() };
+    }
+    result
+}
+
+#[cfg(target_os = "windows")]
+fn app_icon_cache() -> &'static Mutex<AppIconCache> {
+    static CACHE: OnceLock<Mutex<AppIconCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(AppIconCache::new(APP_ICON_CACHE_CAPACITY)))
+}
+
+#[cfg(target_os = "windows")]
+fn cached_app_icon_for_executable(path: &Path) -> Option<Option<String>> {
     let key = executable_icon_cache_key(path);
-    let cache = CACHE.get_or_init(|| Mutex::new(AppIconCache::new(APP_ICON_CACHE_CAPACITY)));
+    app_icon_cache()
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(&key))
+}
+
+#[cfg(target_os = "windows")]
+fn app_icon_for_executable(path: &Path) -> Option<String> {
+    let key = executable_icon_cache_key(path);
+    let cache = app_icon_cache();
     if let Some(icon) = cache.lock().ok().and_then(|cache| cache.get(&key)) {
         return icon;
     }
@@ -2468,9 +2844,30 @@ fn source_app_identity_for_process_id(process_id: u32) -> Option<SourceAppIdenti
     })
 }
 
+#[cfg(target_os = "windows")]
+fn source_app_identity_cached_for_process_id(
+    process_id: u32,
+) -> (Option<SourceAppIdentity>, Option<PathBuf>) {
+    let Some(path) = process_image_path(process_id) else {
+        return (None, None);
+    };
+    let name = friendly_app_name(path.to_string_lossy().as_ref());
+    match cached_app_icon_for_executable(&path) {
+        Some(icon) => (Some(SourceAppIdentity { name, icon }), None),
+        None => (Some(SourceAppIdentity { name, icon: None }), Some(path)),
+    }
+}
+
 #[cfg(not(target_os = "windows"))]
 fn source_app_identity_for_process_id(_process_id: u32) -> Option<SourceAppIdentity> {
     None
+}
+
+#[cfg(not(target_os = "windows"))]
+fn source_app_identity_cached_for_process_id(
+    _process_id: u32,
+) -> (Option<SourceAppIdentity>, Option<PathBuf>) {
+    (None, None)
 }
 
 fn source_app_identity_for_window(window_handle: isize) -> Option<SourceAppIdentity> {
@@ -2483,9 +2880,9 @@ fn foreground_source_app() -> Option<SourceAppIdentity> {
 
 fn choose_clipboard_source(
     clipboard_owner: Option<SourceAppIdentity>,
-    foreground_app: Option<SourceAppIdentity>,
+    foreground_app: impl FnOnce() -> Option<SourceAppIdentity>,
 ) -> Option<SourceAppIdentity> {
-    clipboard_owner.or(foreground_app)
+    clipboard_owner.or_else(foreground_app)
 }
 
 #[cfg(target_os = "windows")]
@@ -2681,9 +3078,15 @@ fn external_target_identity(window_handle: isize) -> Option<PasteTargetIdentity>
 }
 
 #[cfg(target_os = "windows")]
+static FOREGROUND_EVENT_HOOK: AtomicIsize = AtomicIsize::new(0);
+#[cfg(target_os = "windows")]
+static FOREGROUND_EVENT_HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(target_os = "windows")]
 fn start_foreground_tracking(app: &AppHandle) {
     use windows::Win32::{
         Foundation::HWND,
+        System::Threading::GetCurrentThreadId,
         UI::{
             Accessibility::{SetWinEventHook, HWINEVENTHOOK},
             WindowsAndMessaging::{
@@ -2737,8 +3140,57 @@ fn start_foreground_tracking(app: &AppHandle) {
     };
     if hook.0.is_null() {
         log::warn!("前台窗口跟踪不可用");
+    } else {
+        FOREGROUND_EVENT_HOOK_THREAD_ID.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
+        FOREGROUND_EVENT_HOOK.store(hook.0 as isize, Ordering::Release);
     }
 }
+
+#[cfg(target_os = "windows")]
+fn unhook_foreground_tracking_on_owner_thread() -> bool {
+    use windows::Win32::{
+        System::Threading::GetCurrentThreadId,
+        UI::Accessibility::{UnhookWinEvent, HWINEVENTHOOK},
+    };
+
+    let owner_thread = FOREGROUND_EVENT_HOOK_THREAD_ID.load(Ordering::Acquire);
+    if owner_thread == 0 {
+        return true;
+    }
+    if unsafe { GetCurrentThreadId() } != owner_thread {
+        return false;
+    }
+    let raw = FOREGROUND_EVENT_HOOK.swap(0, Ordering::AcqRel);
+    if raw != 0 {
+        let _ = unsafe { UnhookWinEvent(HWINEVENTHOOK(raw as *mut core::ffi::c_void)) };
+    }
+    FOREGROUND_EVENT_HOOK_THREAD_ID.store(0, Ordering::Release);
+    true
+}
+
+#[cfg(target_os = "windows")]
+fn stop_foreground_tracking(app: &AppHandle) {
+    if FOREGROUND_EVENT_HOOK.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    if unhook_foreground_tracking_on_owner_thread() {
+        return;
+    }
+    // UnhookWinEvent 要求在安装钩子的线程执行；后台线程仅派发回主线程，不在错误线程消费句柄。
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    if app
+        .run_on_main_thread(move || {
+            let _ = unhook_foreground_tracking_on_owner_thread();
+            let _ = done_tx.send(());
+        })
+        .is_ok()
+    {
+        let _ = done_rx.recv_timeout(Duration::from_millis(100));
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn stop_foreground_tracking(_app: &AppHandle) {}
 
 #[cfg(target_os = "windows")]
 fn recent_external_target() -> Option<PasteTargetIdentity> {
@@ -2754,7 +3206,12 @@ fn recent_external_target() -> Option<PasteTargetIdentity> {
     None
 }
 
-fn capture_foreground_paste_target(use_recent: bool) -> Option<ForegroundPasteTargetSnapshot> {
+struct CachedForegroundPasteTarget {
+    snapshot: ForegroundPasteTargetSnapshot,
+    pending_icon_path: Option<PathBuf>,
+}
+
+fn capture_foreground_paste_target_cached(use_recent: bool) -> Option<CachedForegroundPasteTarget> {
     #[cfg(target_os = "windows")]
     let identity = if use_recent {
         recent_external_target()?
@@ -2766,10 +3223,16 @@ fn capture_foreground_paste_target(use_recent: bool) -> Option<ForegroundPasteTa
         let _ = use_recent;
         recent_external_target()?
     };
-    Some(ForegroundPasteTargetSnapshot {
-        source_app: source_app_identity_for_process_id(identity.process_id),
-        elevated: process_id_is_elevated(identity.process_id).unwrap_or(true),
-        identity,
+    // 呼出面板仅查内存图标缓存，未命中时异步补发，避免磁盘/Shell 提取拖慢首帧。
+    let (source_app, pending_icon_path) =
+        source_app_identity_cached_for_process_id(identity.process_id);
+    Some(CachedForegroundPasteTarget {
+        snapshot: ForegroundPasteTargetSnapshot {
+            source_app,
+            elevated: process_id_is_elevated(identity.process_id).unwrap_or(true),
+            identity,
+        },
+        pending_icon_path,
     })
 }
 
@@ -2926,22 +3389,64 @@ fn physical_modifier_states() -> [bool; 5] {
 }
 
 #[cfg(target_os = "windows")]
-fn wait_for_physical_modifiers_released(deadline_ms: Option<u64>) -> bool {
+fn allow_target_foreground(process_id: u32) {
+    use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
+
+    if process_id != 0 {
+        let _ = unsafe { AllowSetForegroundWindow(process_id) };
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn allow_target_foreground(_process_id: u32) {}
+
+fn wait_for_modifiers_released_with<F, N>(
+    timeout: Duration,
+    deadline_ms: Option<u64>,
+    mut modifiers_released: F,
+    mut now_ms: N,
+    sleep_step: Duration,
+) -> bool
+where
+    F: FnMut() -> bool,
+    N: FnMut() -> Option<u64>,
+{
     let started = Instant::now();
     loop {
         if deadline_ms.is_some_and(|deadline| {
-            unix_time_millis().is_none_or(|now| !helper_deadline_allows_injection(deadline, now))
+            now_ms().is_none_or(|now| !helper_deadline_allows_injection(deadline, now))
         }) {
             return false;
         }
-        if modifier_states_are_released(&physical_modifier_states()) {
+        if modifiers_released() {
             return true;
         }
-        if started.elapsed() >= MODIFIER_RELEASE_TIMEOUT {
+        if started.elapsed() >= timeout {
             return false;
         }
-        thread::sleep(Duration::from_millis(10));
+        if !sleep_step.is_zero() {
+            thread::sleep(sleep_step);
+        }
     }
+}
+
+#[cfg(target_os = "windows")]
+fn wait_for_physical_modifiers_released_within(
+    timeout: Duration,
+    deadline_ms: Option<u64>,
+) -> bool {
+    wait_for_modifiers_released_with(
+        timeout,
+        deadline_ms,
+        || modifier_states_are_released(&physical_modifier_states()),
+        unix_time_millis,
+        Duration::from_millis(10),
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn wait_for_physical_modifiers_released(deadline_ms: Option<u64>) -> bool {
+    wait_for_physical_modifiers_released_within(MODIFIER_RELEASE_TIMEOUT, deadline_ms)
 }
 
 #[cfg(target_os = "windows")]
@@ -3046,7 +3551,7 @@ fn elevated_focus_matches(identity: &PasteTargetIdentity) -> bool {
 fn focus_target_and_send_ctrl_v(
     identity: &PasteTargetIdentity,
     deadline_ms: Option<u64>,
-    clipboard_ready: impl FnOnce() -> bool,
+    mut clipboard_ready: impl FnMut() -> bool,
 ) -> Result<(), &'static str> {
     use windows::Win32::{
         Foundation::HWND,
@@ -3066,7 +3571,9 @@ fn focus_target_and_send_ctrl_v(
         let _ = unsafe { ShowWindow(target, SW_RESTORE) };
     }
 
-    let focused = {
+    let focused = if target_is_foreground(identity) {
+        true
+    } else {
         let _foreground_attachment = attach_to_foreground_thread();
         (0..FOREGROUND_ACTIVATION_ATTEMPTS).any(|_| {
             let _ = unsafe { BringWindowToTop(target) };
@@ -3105,7 +3612,24 @@ fn focus_target_and_send_ctrl_v(
         return Err("foreground_mismatch");
     }
     if !modifier_states_are_released(&physical_modifier_states()) {
-        return Err("modifiers_pressed");
+        if !wait_for_physical_modifiers_released_within(MODIFIER_RECHECK_TIMEOUT, deadline_ms) {
+            return Err("modifiers_pressed");
+        }
+        if !target_identity_is_current(identity) || !target_is_foreground(identity) {
+            return Err("foreground_mismatch");
+        }
+        if deadline_ms.is_some_and(|deadline| {
+            unix_time_millis().is_none_or(|now| !helper_deadline_allows_injection(deadline, now))
+                || !elevated_focus_matches(identity)
+        }) {
+            return Err("helper_request_expired_or_focus_changed");
+        }
+        if !clipboard_ready() {
+            return Err("clipboard_changed");
+        }
+        if !modifier_states_are_released(&physical_modifier_states()) {
+            return Err("modifiers_pressed");
+        }
     }
 
     let inputs = ctrl_v_inputs();
@@ -3769,6 +4293,7 @@ fn clipboard_matches_snapshot(expected: &ClipboardSnapshot) -> Option<bool> {
 }
 
 fn verified_elevated_clipboard_sequence(expected: &ClipboardSnapshot) -> Option<u64> {
+    let _access = clipboard_write_access().ok()?;
     let before = clipboard_sequence()?;
     (clipboard_matches_snapshot(expected) == Some(true)
         && clipboard_sequence_matches(before, clipboard_sequence()))
@@ -3806,127 +4331,209 @@ fn write_internal_clipboard(
     }
 }
 
-fn start_clipboard_monitor(
+#[cfg(target_os = "windows")]
+static CLIPBOARD_MONITOR_HWND: AtomicIsize = AtomicIsize::new(0);
+#[cfg(target_os = "windows")]
+static CLIPBOARD_MONITOR_EXITED: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "windows")]
+const WM_QUICKPASTE_CLIPBOARD_RECHECK: u32 = 0x8000 + 1;
+#[cfg(target_os = "windows")]
+const WM_QUICKPASTE_MONITOR_SHUTDOWN: u32 = 0x8000 + 2;
+#[cfg(target_os = "windows")]
+const CLIPBOARD_RETRY_TIMER_ID: usize = 1;
+const PBT_APMRESUMESUSPEND_EVENT: usize = 0x0007;
+const PBT_APMRESUMEAUTOMATIC_EVENT: usize = 0x0012;
+
+fn power_broadcast_triggers_clipboard_recheck(wparam: usize) -> bool {
+    matches!(
+        wparam,
+        PBT_APMRESUMESUSPEND_EVENT | PBT_APMRESUMEAUTOMATIC_EVENT
+    )
+}
+
+fn clipboard_monitor_next_timer_ms(delay: Option<Duration>) -> Option<u32> {
+    delay.map(|duration| duration.as_millis().clamp(10, 60_000) as u32)
+}
+
+#[cfg(target_os = "windows")]
+fn nudge_clipboard_monitor() {
+    use windows::Win32::{
+        Foundation::{HWND, LPARAM, WPARAM},
+        UI::WindowsAndMessaging::PostMessageW,
+    };
+
+    let raw = CLIPBOARD_MONITOR_HWND.load(Ordering::Acquire);
+    if raw != 0 {
+        let _ = unsafe {
+            PostMessageW(
+                Some(HWND(raw as *mut core::ffi::c_void)),
+                WM_QUICKPASTE_CLIPBOARD_RECHECK,
+                WPARAM(0),
+                LPARAM(0),
+            )
+        };
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn nudge_clipboard_monitor() {}
+
+#[cfg(target_os = "windows")]
+fn stop_clipboard_monitor() {
+    use windows::Win32::{
+        Foundation::{HWND, LPARAM, WPARAM},
+        UI::WindowsAndMessaging::PostMessageW,
+    };
+
+    let raw = CLIPBOARD_MONITOR_HWND.load(Ordering::Acquire);
+    if raw == 0 {
+        return;
+    }
+    let _ = unsafe {
+        PostMessageW(
+            Some(HWND(raw as *mut core::ffi::c_void)),
+            WM_QUICKPASTE_MONITOR_SHUTDOWN,
+            WPARAM(0),
+            LPARAM(0),
+        )
+    };
+    let deadline = Instant::now() + Duration::from_millis(200);
+    while !CLIPBOARD_MONITOR_EXITED.load(Ordering::Acquire) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn stop_clipboard_monitor() {}
+
+struct ClipboardMonitorProcessor {
     app: AppHandle,
     control: CaptureControl,
     exclusions: CaptureExclusions,
-    health: CaptureHealth,
     internal_writes: InternalClipboardWrites,
     metrics: AcceptanceMetricsState,
-) {
-    thread::spawn(move || {
-        let mut clipboard = match retry_with_delay(
-            CLIPBOARD_INITIALIZATION_ATTEMPTS,
-            CLIPBOARD_INITIALIZATION_RETRY_DELAY,
-            || match Clipboard::new() {
-                Ok(clipboard) => Some(clipboard),
-                Err(error) => {
-                    log::warn!("系统剪贴板初始化失败，将有限重试: {error}");
-                    None
-                }
-            },
-        ) {
-            Some(clipboard) => clipboard,
-            None => {
-                health.finish(false);
-                let _ = app.emit(CAPTURE_AVAILABILITY_EVENT, health.snapshot());
-                log::error!("多次尝试后仍无法初始化系统剪贴板监听");
-                return;
-            }
+    clipboard: Clipboard,
+    last_sequence: Option<u64>,
+    backoff: Option<ClipboardReadBackoff>,
+    last_signature: Option<u64>,
+    warning_throttle: diagnostics::WarningThrottle,
+}
+
+impl ClipboardMonitorProcessor {
+    fn new(
+        app: AppHandle,
+        control: CaptureControl,
+        exclusions: CaptureExclusions,
+        internal_writes: InternalClipboardWrites,
+        metrics: AcceptanceMetricsState,
+        clipboard: Clipboard,
+    ) -> Self {
+        Self {
+            app,
+            control,
+            exclusions,
+            internal_writes,
+            metrics,
+            clipboard,
+            last_sequence: None,
+            backoff: None,
+            last_signature: None,
+            warning_throttle: diagnostics::WarningThrottle::default(),
+        }
+    }
+
+    fn process_pending(&mut self) -> Option<Duration> {
+        let Ok(access) = CLIPBOARD_ACCESS.try_lock() else {
+            return Some(Duration::from_millis(40));
         };
-        health.finish(true);
-        let _ = app.emit(CAPTURE_AVAILABILITY_EVENT, health.snapshot());
-        let mut last_sequence = None;
-        let mut backoff: Option<ClipboardReadBackoff> = None;
-        let mut last_signature = None;
-        let mut warning_throttle = diagnostics::WarningThrottle::default();
-
-        loop {
-            let Ok(access) = CLIPBOARD_ACCESS.try_lock() else {
-                thread::sleep(CLIPBOARD_POLL_INTERVAL);
-                continue;
-            };
-            let sequence = clipboard_sequence();
-            if sequence.is_some()
-                && backoff
-                    .as_ref()
-                    .is_some_and(|state| state.sequence != sequence)
-                && backoff.take().is_some_and(|state| state.sequence.is_some())
-            {
-                let _ = metrics
-                    .record_capture_terminal(metrics::CaptureTerminalOutcome::RetryExhausted);
-            }
-            let sequence_is_committed = sequence.is_some() && sequence == last_sequence;
-            let sequence_retry_pending = backoff
+        let sequence = clipboard_sequence();
+        if sequence.is_some()
+            && self
+                .backoff
                 .as_ref()
-                .is_some_and(|state| state.is_waiting(sequence, Instant::now()));
-            if sequence_is_committed || sequence_retry_pending {
-                drop(access);
-                thread::sleep(CLIPBOARD_POLL_INTERVAL);
-                continue;
-            }
+                .is_some_and(|state| state.sequence != sequence)
+            && self
+                .backoff
+                .take()
+                .is_some_and(|state| state.sequence.is_some())
+        {
+            let _ = self
+                .metrics
+                .record_capture_terminal(metrics::CaptureTerminalOutcome::RetryExhausted);
+        }
+        let sequence_is_committed = sequence.is_some() && sequence == self.last_sequence;
+        let now = Instant::now();
+        if sequence_is_committed {
+            drop(access);
+            return None;
+        }
+        if let Some(state) = self
+            .backoff
+            .as_ref()
+            .filter(|state| state.is_waiting(sequence, now))
+        {
+            let delay = state.remaining_delay(now);
+            drop(access);
+            return Some(delay);
+        }
 
-            let previous_backoff = backoff.take();
-            let outcome = retry_clipboard_snapshot_read(
-                CLIPBOARD_READ_ATTEMPTS,
-                CLIPBOARD_READ_RETRY_DELAY,
-                || read_clipboard_snapshot(&mut clipboard),
+        let previous_backoff = self.backoff.take();
+        let outcome =
+            retry_clipboard_snapshot_read_with_delays(&CLIPBOARD_READ_RETRY_DELAYS, || {
+                read_clipboard_snapshot(&mut self.clipboard)
+            });
+        if let Some(candidate) = monitor_omission_candidate(&outcome) {
+            log::debug!(
+                "剪贴板变更仅包含无法捕获的格式: sequence={:?}, omitted={:?}",
+                candidate.sequence,
+                candidate.package.omitted_formats
             );
-            if let Some(candidate) = monitor_omission_candidate(&outcome) {
-                log::debug!(
-                    "剪贴板变更仅包含无法捕获的格式: sequence={:?}, omitted={:?}",
-                    candidate.sequence,
-                    candidate.package.omitted_formats
-                );
-            }
-            last_sequence = committed_clipboard_sequence(last_sequence, &outcome);
+        }
+        self.last_sequence = committed_clipboard_sequence(self.last_sequence, &outcome);
 
-            match outcome {
-                ClipboardReadOutcome::Captured {
-                    snapshot,
-                    sequence: stable_sequence,
-                } => {
-                    let signature = snapshot_signature(&snapshot);
-                    let internal_write = internal_writes.consume(stable_sequence, signature);
-                    drop(access);
-                    if internal_write {
-                        let outcome = captured_snapshot_terminal_outcome(
-                            true, true, false, false, true, None,
-                        );
-                        let _ = metrics.record_capture_terminal(outcome);
-                        last_signature = Some(signature);
-                        thread::sleep(Duration::from_millis(20));
-                        continue;
-                    }
+        match outcome {
+            ClipboardReadOutcome::Captured {
+                snapshot,
+                sequence: stable_sequence,
+            } => {
+                let signature = snapshot_signature(&snapshot);
+                let internal_write = self.internal_writes.consume(stable_sequence, signature);
+                drop(access);
+                if internal_write {
+                    let outcome =
+                        captured_snapshot_terminal_outcome(true, true, false, false, true, None);
+                    let _ = self.metrics.record_capture_terminal(outcome);
+                    self.last_signature = Some(signature);
+                } else {
                     let should_capture =
-                        should_capture_snapshot(stable_sequence, last_signature, signature);
+                        should_capture_snapshot(stable_sequence, self.last_signature, signature);
                     if !should_capture {
                         let outcome = captured_snapshot_terminal_outcome(
                             false, false, false, false, true, None,
                         );
-                        let _ = metrics.record_capture_terminal(outcome);
+                        let _ = self.metrics.record_capture_terminal(outcome);
                     } else {
                         let mut capture_enabled = false;
                         let mut event_delivered = false;
-                        let paused = control.0.load(Ordering::Relaxed);
+                        let paused = self.control.0.load(Ordering::Relaxed);
                         if paused {
                             let outcome = captured_snapshot_terminal_outcome(
                                 false, true, true, false, true, None,
                             );
-                            let _ = metrics.record_capture_terminal(outcome);
+                            let _ = self.metrics.record_capture_terminal(outcome);
                         } else {
                             let source_app = choose_clipboard_source(
                                 clipboard_owner_source_app(),
-                                foreground_source_app(),
+                                foreground_source_app,
                             );
                             let is_excluded = source_app
                                 .as_ref()
-                                .is_some_and(|source| exclusions.contains(&source.name));
+                                .is_some_and(|source| self.exclusions.contains(&source.name));
                             if is_excluded {
                                 let outcome = captured_snapshot_terminal_outcome(
                                     false, true, false, true, true, None,
                                 );
-                                let _ = metrics.record_capture_terminal(outcome);
+                                let _ = self.metrics.record_capture_terminal(outcome);
                             } else {
                                 capture_enabled = true;
                                 let snapshot = image_capture::promote_file_image(
@@ -3936,7 +4543,7 @@ fn start_clipboard_monitor(
                                         .map_or("", |source| source.name.as_str()),
                                 );
                                 if let Some(payload) = snapshot_payload(snapshot, source_app) {
-                                    match app.emit(CLIPBOARD_EVENT, payload) {
+                                    match self.app.emit(CLIPBOARD_EVENT, payload) {
                                         Ok(()) => event_delivered = true,
                                         Err(error) => {
                                             log::warn!("无法发送剪贴板捕获事件: {error}")
@@ -3950,68 +4557,327 @@ fn start_clipboard_monitor(
                                         true,
                                         Some(event_delivered),
                                     );
-                                    let _ = metrics.record_capture_terminal(outcome);
+                                    let _ = self.metrics.record_capture_terminal(outcome);
                                 } else {
                                     let outcome = captured_snapshot_terminal_outcome(
                                         false, true, false, false, false, None,
                                     );
-                                    let _ = metrics.record_capture_terminal(outcome);
+                                    let _ = self.metrics.record_capture_terminal(outcome);
                                 }
                             }
                         }
-                        last_signature = committed_capture_signature(
-                            last_signature,
+                        self.last_signature = committed_capture_signature(
+                            self.last_signature,
                             signature,
                             capture_enabled,
                             event_delivered,
                         );
                     }
                 }
-                ClipboardReadOutcome::Ignored { sequence, .. } => {
-                    internal_writes.take_observed(sequence);
-                    drop(access);
-                    let _ = metrics
-                        .record_capture_terminal(metrics::CaptureTerminalOutcome::Unsupported);
+            }
+            ClipboardReadOutcome::Ignored { sequence, .. } => {
+                self.internal_writes.take_observed(sequence);
+                drop(access);
+                let _ = self
+                    .metrics
+                    .record_capture_terminal(metrics::CaptureTerminalOutcome::Unsupported);
+            }
+            ClipboardReadOutcome::Exhausted => {
+                let observed = clipboard_sequence();
+                drop(access);
+                let now = Instant::now();
+                let reason = diagnostics::last_clipboard_failure();
+                let resolution =
+                    resolve_clipboard_exhaustion(previous_backoff, sequence, observed, reason, now);
+                self.backoff = resolution.next_backoff;
+                if let Some(retired) = resolution.retired_sequence {
+                    self.last_sequence = Some(retired);
                 }
-                ClipboardReadOutcome::Exhausted => {
-                    let observed = clipboard_sequence();
-                    drop(access);
-                    let now = Instant::now();
-                    let reason = diagnostics::last_clipboard_failure();
-                    if sequence.is_some() && observed.is_some() && sequence != observed {
-                        // 一轮中序号已变，不能把旧内容的失败归给新内容。
-                        if previous_backoff.is_some() {
-                            let _ = metrics.record_capture_terminal(
-                                metrics::CaptureTerminalOutcome::RetryExhausted,
-                            );
-                        }
-                    } else {
-                        let stable = sequence.filter(|_| sequence == observed);
-                        backoff = ClipboardReadBackoff::after_failure(
-                            previous_backoff,
-                            stable,
-                            reason,
-                            now,
-                        );
-                        if backoff.is_none() {
-                            last_sequence = stable;
-                            let _ = metrics.record_capture_terminal(
-                                metrics::CaptureTerminalOutcome::RetryExhausted,
-                            );
-                        }
-                    }
-                    if warning_throttle.should_log(now) {
-                        log::warn!(
-                            "剪贴板读取重试耗尽: reason={reason}; retry_scheduled={}",
-                            backoff.is_some()
-                        );
-                    }
+                if resolution.record_retry_exhausted {
+                    let _ = self
+                        .metrics
+                        .record_capture_terminal(metrics::CaptureTerminalOutcome::RetryExhausted);
+                }
+                if resolution
+                    .outcome
+                    .should_log(&mut self.warning_throttle, now)
+                {
+                    log::warn!(
+                        "剪贴板读取重试耗尽: reason={reason}; outcome={}",
+                        resolution.outcome.as_str()
+                    );
                 }
             }
-
-            thread::sleep(CLIPBOARD_POLL_INTERVAL);
         }
-    });
+
+        if let Some(state) = self.backoff.as_ref() {
+            return Some(state.remaining_delay(Instant::now()));
+        }
+        let latest = clipboard_sequence();
+        if latest.is_some() && latest != self.last_sequence {
+            return Some(Duration::from_millis(20));
+        }
+        None
+    }
+}
+
+fn run_polling_clipboard_monitor(mut processor: ClipboardMonitorProcessor) {
+    loop {
+        let next = processor.process_pending();
+        thread::sleep(
+            next.unwrap_or(CLIPBOARD_POLL_INTERVAL)
+                .min(CLIPBOARD_POLL_INTERVAL),
+        );
+    }
+}
+
+#[cfg(any(test, target_os = "windows"))]
+struct MonitorWindowState<T> {
+    processor: std::cell::RefCell<T>,
+    recheck_pending: std::cell::Cell<bool>,
+}
+
+#[cfg(any(test, target_os = "windows"))]
+impl<T> MonitorWindowState<T> {
+    fn new(processor: T) -> Self {
+        Self {
+            processor: std::cell::RefCell::new(processor),
+            recheck_pending: std::cell::Cell::new(false),
+        }
+    }
+}
+
+#[cfg(any(test, target_os = "windows"))]
+fn drive_monitor_reentrant_trigger<T>(
+    state: &MonitorWindowState<T>,
+    mut run_once: impl FnMut(&mut T) -> bool,
+) {
+    let Ok(mut processor) = state.processor.try_borrow_mut() else {
+        // wndproc 同步重入时仅置位待复查标志，绝不构造重叠 &mut 引用。
+        state.recheck_pending.set(true);
+        return;
+    };
+    loop {
+        state.recheck_pending.set(false);
+        if !run_once(&mut processor) {
+            state.recheck_pending.set(false);
+            break;
+        }
+        if !state.recheck_pending.replace(false) {
+            break;
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn run_windows_event_driven_clipboard_monitor(
+    processor: Box<ClipboardMonitorProcessor>,
+) -> Result<(), Box<ClipboardMonitorProcessor>> {
+    use windows::{
+        core::w,
+        Win32::{
+            Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
+            System::{
+                DataExchange::{AddClipboardFormatListener, RemoveClipboardFormatListener},
+                LibraryLoader::GetModuleHandleW,
+            },
+            UI::WindowsAndMessaging::{
+                CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+                GetWindowLongPtrW, IsWindow, KillTimer, PostQuitMessage, RegisterClassExW,
+                SetTimer, SetWindowLongPtrW, TranslateMessage, GWLP_USERDATA, MSG, WINDOW_STYLE,
+                WM_CLIPBOARDUPDATE, WM_DESTROY, WM_POWERBROADCAST, WM_TIMER, WNDCLASSEXW,
+                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            },
+        },
+    };
+
+    unsafe fn trigger_monitor(hwnd: HWND, state: &MonitorWindowState<ClipboardMonitorProcessor>) {
+        drive_monitor_reentrant_trigger(state, |processor| {
+            if !IsWindow(Some(hwnd)).as_bool() || GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 {
+                return false;
+            }
+            let _ = KillTimer(Some(hwnd), CLIPBOARD_RETRY_TIMER_ID);
+            let next_delay = clipboard_monitor_next_timer_ms(processor.process_pending());
+            if !IsWindow(Some(hwnd)).as_bool() || GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 {
+                return false;
+            }
+            if let Some(delay_ms) = next_delay {
+                let _ = SetTimer(Some(hwnd), CLIPBOARD_RETRY_TIMER_ID, delay_ms, None);
+            }
+            true
+        });
+    }
+
+    unsafe extern "system" fn clipboard_monitor_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let user_data = GetWindowLongPtrW(hwnd, GWLP_USERDATA)
+            as *const MonitorWindowState<ClipboardMonitorProcessor>;
+        match msg {
+            WM_CLIPBOARDUPDATE | WM_QUICKPASTE_CLIPBOARD_RECHECK => {
+                if let Some(state) = user_data.as_ref() {
+                    trigger_monitor(hwnd, state);
+                }
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == CLIPBOARD_RETRY_TIMER_ID => {
+                if let Some(state) = user_data.as_ref() {
+                    trigger_monitor(hwnd, state);
+                }
+                LRESULT(0)
+            }
+            WM_POWERBROADCAST if power_broadcast_triggers_clipboard_recheck(wparam.0) => {
+                if let Some(state) = user_data.as_ref() {
+                    trigger_monitor(hwnd, state);
+                }
+                LRESULT(0)
+            }
+            WM_QUICKPASTE_MONITOR_SHUTDOWN => {
+                let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                let _ = KillTimer(Some(hwnd), CLIPBOARD_RETRY_TIMER_ID);
+                let _ = RemoveClipboardFormatListener(hwnd);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                CLIPBOARD_MONITOR_HWND.store(0, Ordering::Release);
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    let class_name = w!("QuickPasteClipboardMonitorWindow");
+    let hinstance = unsafe { GetModuleHandleW(None) }
+        .map(|module| HINSTANCE(module.0))
+        .unwrap_or_default();
+    let window_class = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(clipboard_monitor_wndproc),
+        hInstance: hinstance,
+        lpszClassName: class_name,
+        ..Default::default()
+    };
+    let _ = unsafe { RegisterClassExW(&window_class) };
+    // 使用隐藏顶层工具窗口而非 HWND_MESSAGE，以同时接收 WM_CLIPBOARDUPDATE 与系统广播 WM_POWERBROADCAST。
+    let Ok(hwnd) = (unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            class_name,
+            w!("QuickPaste Clipboard Monitor"),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(hinstance),
+            None,
+        )
+    }) else {
+        return Err(processor);
+    };
+    if unsafe { AddClipboardFormatListener(hwnd) }.is_err() {
+        let _ = unsafe { DestroyWindow(hwnd) };
+        return Err(processor);
+    }
+
+    let boxed_ptr = Box::into_raw(Box::new(MonitorWindowState::new(*processor)));
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, boxed_ptr as isize);
+    }
+    CLIPBOARD_MONITOR_EXITED.store(false, Ordering::Release);
+    CLIPBOARD_MONITOR_HWND.store(hwnd.0 as isize, Ordering::Release);
+
+    // 启动即做一次基线扫描，后续完全由 WM_CLIPBOARDUPDATE / 休眠唤醒 / 退避单次定时器驱动。
+    unsafe {
+        if let Some(state) =
+            (boxed_ptr as *const MonitorWindowState<ClipboardMonitorProcessor>).as_ref()
+        {
+            trigger_monitor(hwnd, state);
+        }
+    }
+
+    let mut message = MSG::default();
+    while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
+        unsafe {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+
+    CLIPBOARD_MONITOR_HWND.store(0, Ordering::Release);
+    unsafe {
+        // 即使 GetMessageW 异常退出或收到外部 WM_QUIT，也必须先注销并销毁窗口、清空 GWLP_USERDATA，再释放堆状态。
+        if IsWindow(Some(hwnd)).as_bool() {
+            let _ = KillTimer(Some(hwnd), CLIPBOARD_RETRY_TIMER_ID);
+            let _ = RemoveClipboardFormatListener(hwnd);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+    drop(unsafe { Box::from_raw(boxed_ptr) });
+    CLIPBOARD_MONITOR_EXITED.store(true, Ordering::Release);
+    Ok(())
+}
+
+fn start_clipboard_monitor(
+    app: AppHandle,
+    control: CaptureControl,
+    exclusions: CaptureExclusions,
+    health: CaptureHealth,
+    internal_writes: InternalClipboardWrites,
+    metrics: AcceptanceMetricsState,
+) {
+    let _ = thread::Builder::new()
+        .name("quickpaste-clipboard-monitor".to_owned())
+        .spawn(move || {
+            let clipboard = match retry_with_delay(
+                CLIPBOARD_INITIALIZATION_ATTEMPTS,
+                CLIPBOARD_INITIALIZATION_RETRY_DELAY,
+                || match Clipboard::new() {
+                    Ok(clipboard) => Some(clipboard),
+                    Err(error) => {
+                        log::warn!("系统剪贴板初始化失败，将有限重试: {error}");
+                        None
+                    }
+                },
+            ) {
+                Some(clipboard) => clipboard,
+                None => {
+                    health.finish(false);
+                    let _ = app.emit(CAPTURE_AVAILABILITY_EVENT, health.snapshot());
+                    log::error!("多次尝试后仍无法初始化系统剪贴板监听");
+                    return;
+                }
+            };
+            health.finish(true);
+            let _ = app.emit(CAPTURE_AVAILABILITY_EVENT, health.snapshot());
+            let processor = ClipboardMonitorProcessor::new(
+                app,
+                control,
+                exclusions,
+                internal_writes,
+                metrics,
+                clipboard,
+            );
+            #[cfg(target_os = "windows")]
+            {
+                if let Err(fallback_processor) =
+                    run_windows_event_driven_clipboard_monitor(Box::new(processor))
+                {
+                    log::warn!("无法注册 Windows 剪贴板格式监听器，降级为轮询模式");
+                    run_polling_clipboard_monitor(*fallback_processor);
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            run_polling_clipboard_monitor(processor);
+        });
 }
 
 #[tauri::command]
@@ -4223,33 +5089,83 @@ fn activate_quick_panel_from_foreground(
         return;
     }
 
-    let snapshot = capture_foreground_paste_target(from_tray);
-    let target_identity = snapshot.as_ref().map(|snapshot| snapshot.identity.clone());
-    let (source_app, elevated) = match snapshot {
-        Some(snapshot) => {
+    let cached_target = capture_foreground_paste_target_cached(from_tray);
+    let target_identity = cached_target
+        .as_ref()
+        .map(|cached| cached.snapshot.identity.clone());
+    let (source_app, elevated, pending_icon_path) = match cached_target {
+        Some(cached) => {
             paste_target.clear();
-            paste_target.refresh_if_newer(&snapshot.identity);
-            (snapshot.source_app, snapshot.elevated)
+            paste_target.refresh_if_newer(&cached.snapshot.identity);
+            (
+                cached.snapshot.source_app,
+                cached.snapshot.elevated,
+                cached.pending_icon_path,
+            )
         }
         None => {
             paste_target.clear();
-            (None, false)
+            (None, false, None)
         }
     };
-    show_quick_panel(
+    // 呼出面板时顺带核对剪贴板序列号，弥补 RDP 等极端环境下可能丢失的剪贴板事件。
+    nudge_clipboard_monitor();
+    let Some(session_id) = show_quick_panel(
         app,
-        target_identity,
-        source_app,
+        target_identity.clone(),
+        source_app.clone(),
         elevated,
         sample_started_at,
-    );
+    ) else {
+        return;
+    };
+    if let (Some(identity), Some(icon_path)) = (target_identity, pending_icon_path) {
+        let (label, _) = paste_target_presentation(source_app);
+        if !label.is_empty() {
+            let app_handle = app.clone();
+            let target = paste_target.inner().clone();
+            let window_handle = identity.window_handle;
+            let process_id = identity.process_id;
+            tauri::async_runtime::spawn_blocking(move || {
+                #[cfg(target_os = "windows")]
+                let icon = app_icon_for_executable(&icon_path);
+                #[cfg(not(target_os = "windows"))]
+                let icon: Option<String> = {
+                    let _ = icon_path;
+                    None
+                };
+                if icon.is_none() {
+                    return;
+                }
+                let app_for_event = app_handle.clone();
+                let _ = app_handle.run_on_main_thread(move || {
+                    if !target.snapshot().is_some_and(|latest| {
+                        latest.window_handle == window_handle && latest.process_id == process_id
+                    }) || current_quick_panel_session_id(&app_for_event) != session_id
+                        || app_for_event.state::<CurrentWindowMode>().get() != WindowMode::Quick
+                    {
+                        return;
+                    }
+                    let _ = app_for_event.emit(
+                        PASTE_TARGET_EVENT,
+                        PasteTargetPayload {
+                            session_id,
+                            source_app: label,
+                            source_app_icon: icon,
+                            elevated,
+                        },
+                    );
+                });
+            });
+        }
+    }
 }
 
 fn show_main_window(app: &AppHandle) {
     if let Some(target) = app.try_state::<PasteTarget>() {
         clear_paste_target_and_notify(app, &target);
     }
-    show_quick_panel(app, None, None, false, None);
+    let _ = show_quick_panel(app, None, None, false, None);
 }
 
 fn show_quick_panel(
@@ -4258,7 +5174,7 @@ fn show_quick_panel(
     source_app: Option<SourceAppIdentity>,
     elevated: bool,
     sample_started_at: Option<Instant>,
-) {
+) -> Option<u64> {
     // 鼠标坐标也在抢焦点前快照；跨进程 caret 读取失败时不会产生二次跳动。
     let pointer = app
         .cursor_position()
@@ -4275,7 +5191,7 @@ fn show_quick_panel(
     let anchor = choose_popup_anchor(caret, pointer);
     if let Err(error) = set_window_mode_internal(app, WindowMode::Quick, anchor, monitor_hint) {
         log::warn!("无法定位快捷面板: {error}");
-        return;
+        return None;
     }
     let session_id = app
         .try_state::<CurrentQuickPanelSession>()
@@ -4308,6 +5224,7 @@ fn show_quick_panel(
     if let Err(error) = present_main_window(app) {
         log::warn!("无法显示快捷面板: {error}");
     }
+    Some(session_id)
 }
 
 pub(crate) fn request_app_quit(app: &AppHandle) {
@@ -4323,7 +5240,7 @@ pub(crate) fn request_app_quit(app: &AppHandle) {
         thread::sleep(QUIT_FALLBACK_TIMEOUT);
         if take_pending_quit(&fallback_requested, request_id) {
             log::info!("QuickPaste exit: reason=quit-timeout; code=0");
-            flush_acceptance_metrics(&fallback_app);
+            prepare_app_shutdown(&fallback_app);
             fallback_app.exit(0);
         }
     });
@@ -4332,8 +5249,28 @@ pub(crate) fn request_app_quit(app: &AppHandle) {
 #[tauri::command]
 fn exit_app(app: AppHandle) {
     log::info!("QuickPaste exit: reason=user; code=0");
-    flush_acceptance_metrics(&app);
+    prepare_app_shutdown(&app);
     app.exit(0);
+}
+
+fn prepare_app_shutdown(app: &AppHandle) {
+    static SHUTDOWN_PREPARED: AtomicBool = AtomicBool::new(false);
+    if SHUTDOWN_PREPARED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    stop_foreground_tracking(app);
+    stop_clipboard_monitor();
+    flush_acceptance_metrics(app);
+    if let Some(history_state) = app.try_state::<HistoryRuntimeState>() {
+        if let Ok(mut runtime) = history_state.runtime.lock() {
+            if let Err(error) = runtime.prepare_clean_shutdown() {
+                log::warn!("退出前无法写入历史干净关闭标记: {error}");
+            }
+        }
+    }
 }
 
 fn flush_acceptance_metrics(app: &AppHandle) {
@@ -4356,61 +5293,106 @@ fn clipboard_write_access() -> Result<std::sync::MutexGuard<'static, ()>, String
         .map_err(|_| "无法访问系统剪贴板，请重试".into())
 }
 
+fn paste_operation_access() -> Result<std::sync::MutexGuard<'static, ()>, String> {
+    PASTE_OPERATION
+        .lock()
+        .map_err(|_| "粘贴操作锁不可用，请重试".into())
+}
+
 #[tauri::command]
-fn write_clipboard_text(
+async fn write_clipboard_text(
     text: String,
     internal_writes: State<'_, InternalClipboardWrites>,
 ) -> Result<(), String> {
-    let _access = clipboard_write_access()?;
-    let expected = ClipboardSnapshot::Text(text.clone());
-    write_internal_clipboard(&internal_writes, &expected, || {
-        write_text_to_clipboard(&text)
+    let internal_writes = internal_writes.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _access = clipboard_write_access()?;
+        let expected = ClipboardSnapshot::Text(text.clone());
+        write_internal_clipboard(&internal_writes, &expected, || {
+            write_text_to_clipboard(&text)
+        })
+        .map(|_| ())
     })
-    .map(|_| ())
+    .await
+    .map_err(|_| "文本复制后台任务异常结束".to_owned())?
 }
 
 fn write_text_to_clipboard(text: &str) -> Result<Option<u64>, String> {
-    retry_clipboard_write(
-        || Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text)),
-        |error| {
-            clipboard_error_is_retryable(error) || matches!(error, ClipboardError::Unknown { .. })
-        },
-    )
-    .map_err(|error| error.to_string())?;
-    Ok(clipboard_sequence())
+    #[cfg(target_os = "windows")]
+    {
+        clipboard_formats::write_plain_text_internal(text)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        retry_clipboard_write(
+            || Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text)),
+            |error| {
+                clipboard_error_is_retryable(error)
+                    || matches!(error, ClipboardError::Unknown { .. })
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(clipboard_sequence())
+    }
 }
 
 #[tauri::command]
-fn write_clipboard_image(
+async fn write_clipboard_image(
     data_url: String,
     internal_writes: State<'_, InternalClipboardWrites>,
 ) -> Result<(), String> {
-    let image = decode_clipboard_image(&data_url)?;
-    let expected = ClipboardSnapshot::Image {
-        width: image.width,
-        height: image.height,
-        bytes: image.bytes.to_vec(),
-        omitted_formats: Vec::new(),
-    };
-    let _access = clipboard_write_access()?;
-    write_internal_clipboard(&internal_writes, &expected, || {
-        write_image_data_to_clipboard(&image)
+    let internal_writes = internal_writes.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let decoded = decode_clipboard_image_with_png(&data_url)?;
+        #[cfg(target_os = "windows")]
+        let dibv5 = clipboard_formats::build_dibv5_from_rgba(
+            decoded.width,
+            decoded.height,
+            &decoded.rgba_bytes,
+        )
+        .ok_or_else(|| "无法构造剪贴板 DIBV5 图片数据".to_owned())?;
+        let png_bytes = decoded.png_bytes;
+        let expected = ClipboardSnapshot::Image {
+            width: decoded.width,
+            height: decoded.height,
+            bytes: decoded.rgba_bytes,
+            png_bytes: None,
+            omitted_formats: Vec::new(),
+        };
+        let _access = clipboard_write_access()?;
+        write_internal_clipboard(&internal_writes, &expected, || {
+            #[cfg(target_os = "windows")]
+            {
+                clipboard_formats::write_image_package(&png_bytes, &dibv5)
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = &png_bytes;
+                write_expected_image_fallback(&expected)
+            }
+        })
+        .map(|_| ())
     })
-    .map(|_| ())
+    .await
+    .map_err(|_| "图片复制后台任务异常结束".to_owned())?
 }
 
 #[tauri::command]
-fn write_clipboard_formats(
+async fn write_clipboard_formats(
     plain_text: String,
     html: Option<String>,
     rtf_base64: Option<String>,
 ) -> Result<(), String> {
-    let package = clipboard_formats::prepare_format_package(
-        &plain_text,
-        html.as_deref(),
-        rtf_base64.as_deref(),
-    )?;
-    copy_format_package(&package)
+    tauri::async_runtime::spawn_blocking(move || {
+        let package = clipboard_formats::prepare_format_package(
+            &plain_text,
+            html.as_deref(),
+            rtf_base64.as_deref(),
+        )?;
+        copy_format_package(&package)
+    })
+    .await
+    .map_err(|_| "富文本复制后台任务异常结束".to_owned())?
 }
 
 #[tauri::command]
@@ -4485,24 +5467,14 @@ fn copy_format_package(package: &clipboard_formats::FormatPackage) -> Result<(),
     clipboard_formats::write_format_package(package).map(|_| ())
 }
 
-fn decode_clipboard_image(data_url: &str) -> Result<ImageData<'static>, String> {
-    const PNG_DATA_URL_PREFIX: &str = "data:image/png;base64,";
-    let encoded = if data_url.starts_with("data:") {
-        data_url
-            .strip_prefix(PNG_DATA_URL_PREFIX)
-            .ok_or_else(|| "剪贴板图片必须是 PNG data URL".to_owned())?
-    } else {
-        data_url
-    };
-    let max_encoded = clipboard_formats::MAX_CLIPBOARD_IMAGE_SOURCE_BYTES
-        .div_ceil(3)
-        .saturating_mul(4);
-    if encoded.is_empty() || encoded.len() > max_encoded {
-        return Err("剪贴板 PNG 超过 64 MiB 限制".to_owned());
-    }
-    let png = STANDARD
-        .decode(encoded)
-        .map_err(|error| error.to_string())?;
+struct DecodedClipboardImage {
+    width: usize,
+    height: usize,
+    png_bytes: Vec<u8>,
+    rgba_bytes: Vec<u8>,
+}
+
+fn decode_clipboard_png_bytes(png: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
     if png.is_empty() || png.len() > clipboard_formats::MAX_CLIPBOARD_IMAGE_SOURCE_BYTES {
         return Err("剪贴板 PNG 超过 64 MiB 限制".to_owned());
     }
@@ -4524,21 +5496,64 @@ fn decode_clipboard_image(data_url: &str) -> Result<ImageData<'static>, String> 
     ) {
         return Err("剪贴板图片解码后超过 64 MiB、40 MP 或 8192 像素边界".to_owned());
     }
-    Ok(ImageData {
-        width: width as usize,
-        height: height as usize,
-        bytes: Cow::Owned(image.into_raw()),
+    Ok((width as usize, height as usize, image.into_raw()))
+}
+
+fn decode_clipboard_image_with_png(data_url: &str) -> Result<DecodedClipboardImage, String> {
+    const PNG_DATA_URL_PREFIX: &str = "data:image/png;base64,";
+    let encoded = if data_url.starts_with("data:") {
+        data_url
+            .strip_prefix(PNG_DATA_URL_PREFIX)
+            .ok_or_else(|| "剪贴板图片必须是 PNG data URL".to_owned())?
+    } else {
+        data_url
+    };
+    let max_encoded = clipboard_formats::MAX_CLIPBOARD_IMAGE_SOURCE_BYTES
+        .div_ceil(3)
+        .saturating_mul(4);
+    if encoded.is_empty() || encoded.len() > max_encoded {
+        return Err("剪贴板 PNG 超过 64 MiB 限制".to_owned());
+    }
+    let png_bytes = STANDARD
+        .decode(encoded)
+        .map_err(|error| error.to_string())?;
+    let (width, height, rgba_bytes) = decode_clipboard_png_bytes(&png_bytes)?;
+    Ok(DecodedClipboardImage {
+        width,
+        height,
+        png_bytes,
+        rgba_bytes,
     })
 }
 
-fn write_image_data_to_clipboard(image: &ImageData<'_>) -> Result<Option<u64>, String> {
+#[cfg(test)]
+fn decode_clipboard_image(data_url: &str) -> Result<ImageData<'static>, String> {
+    let decoded = decode_clipboard_image_with_png(data_url)?;
+    Ok(ImageData {
+        width: decoded.width,
+        height: decoded.height,
+        bytes: Cow::Owned(decoded.rgba_bytes),
+    })
+}
+
+#[cfg(not(target_os = "windows"))]
+fn write_expected_image_fallback(expected: &ClipboardSnapshot) -> Result<Option<u64>, String> {
+    let ClipboardSnapshot::Image {
+        width,
+        height,
+        bytes,
+        ..
+    } = expected
+    else {
+        return Err("图片剪贴板状态无效".to_owned());
+    };
     retry_clipboard_write(
         || {
             Clipboard::new().and_then(|mut clipboard| {
                 clipboard.set_image(ImageData {
-                    width: image.width,
-                    height: image.height,
-                    bytes: Cow::Borrowed(image.bytes.as_ref()),
+                    width: *width,
+                    height: *height,
+                    bytes: Cow::Borrowed(bytes.as_slice()),
                 })
             })
         },
@@ -4646,7 +5661,59 @@ where
         .map_err(|_| HISTORY_RUNTIME_WORKER_FAILED.to_owned())?
 }
 
+const STARTUP_BACKGROUND_BUSY_RETRIES: usize = 3;
+const STARTUP_BACKGROUND_BUSY_RETRY_DELAY: Duration = Duration::from_millis(500);
+
+fn run_startup_background_verification(runtime: &Weak<Mutex<history::HistoryRuntime>>) {
+    thread::sleep(history::STARTUP_BACKGROUND_VERIFY_DELAY);
+    for step in [
+        history::BackgroundVerifyStep::QuickCheck,
+        history::BackgroundVerifyStep::ForeignKeys,
+        history::BackgroundVerifyStep::FtsIntegrity,
+    ] {
+        let mut busy_attempts = 0usize;
+        loop {
+            let Some(runtime) = runtime.upgrade() else {
+                return;
+            };
+            let outcome = {
+                let Ok(mut runtime) = runtime.lock() else {
+                    return;
+                };
+                if !runtime.needs_background_verification() {
+                    return;
+                }
+                runtime.run_background_verification_step(step)
+            };
+            match outcome {
+                history::BackgroundVerifyOutcome::Passed => {
+                    thread::sleep(Duration::from_millis(50));
+                    break;
+                }
+                history::BackgroundVerifyOutcome::NotNeeded => return,
+                history::BackgroundVerifyOutcome::RetryBusy => {
+                    busy_attempts += 1;
+                    if busy_attempts > STARTUP_BACKGROUND_BUSY_RETRIES {
+                        log::warn!(
+                            "后台历史数据库完整性巡检因短暂锁竞争延后 ({step:?})，下次启动将走完整校验"
+                        );
+                        return;
+                    }
+                    thread::sleep(STARTUP_BACKGROUND_BUSY_RETRY_DELAY);
+                }
+                history::BackgroundVerifyOutcome::Failed(error) => {
+                    log::error!(
+                        "后台历史数据库完整性巡检失败 ({step:?})，已切入只读错误保护态: {error}"
+                    );
+                    return;
+                }
+            }
+        }
+    }
+}
+
 fn history_maintenance_loop(runtime: Weak<Mutex<history::HistoryRuntime>>) {
+    run_startup_background_verification(&runtime);
     loop {
         thread::sleep(history::HISTORY_MAINTENANCE_INTERVAL);
         let Some(runtime) = runtime.upgrade() else {
@@ -4658,6 +5725,9 @@ fn history_maintenance_loop(runtime: Weak<Mutex<history::HistoryRuntime>>) {
         };
         if runtime.purge_expired().is_err() {
             log::warn!("历史恢复暂存清理将在下一维护周期重试");
+        }
+        if let Err(error) = runtime.maybe_merge_fts_index() {
+            log::warn!("后台 FTS5 增量合并失败，将在后续周期重试: {error}");
         }
     }
 }
@@ -4692,15 +5762,10 @@ async fn apply_history_mutation(
     history_state: State<'_, HistoryRuntimeState>,
 ) -> Result<history::HistoryMutationResult, String> {
     run_history_operation(history_state.inner().clone(), move |runtime| {
-        runtime.with_connection(|connection| {
-            history::apply_history_mutation(
-                connection,
-                history::HistoryMutation {
-                    upserts,
-                    delete_ids,
-                    policy,
-                },
-            )
+        runtime.apply_mutation(history::HistoryMutation {
+            upserts,
+            delete_ids,
+            policy,
         })
     })
     .await
@@ -4712,7 +5777,7 @@ async fn query_clipboard_history(
     history_state: State<'_, HistoryRuntimeState>,
 ) -> Result<history::HistoryPage, String> {
     run_history_operation(history_state.inner().clone(), move |runtime| {
-        runtime.with_connection(|connection| history::query_history(connection, query))
+        runtime.query_history(query)
     })
     .await
 }
@@ -4787,7 +5852,7 @@ async fn clear_ordinary_history(
     history_state: State<'_, HistoryRuntimeState>,
 ) -> Result<u64, String> {
     run_history_operation(history_state.inner().clone(), |runtime| {
-        runtime.with_connection(history::clear_ordinary_history)
+        runtime.clear_ordinary_history()
     })
     .await
 }
@@ -4800,11 +5865,14 @@ fn load_user_settings(
 }
 
 #[tauri::command]
-fn save_user_settings(
+async fn save_user_settings(
     settings: serde_json::Value,
     directory: State<'_, HistoryDataDirectory>,
 ) -> Result<(), String> {
-    user_settings::save(&directory.0, &settings)
+    let data_directory = directory.0.clone();
+    tauri::async_runtime::spawn_blocking(move || user_settings::save(&data_directory, &settings))
+        .await
+        .map_err(|_| "保存设置后台任务异常结束".to_owned())?
 }
 
 #[tauri::command]
@@ -4829,25 +5897,33 @@ async fn compact_history_database(
 async fn create_history_backup(
     history_state: State<'_, HistoryRuntimeState>,
 ) -> Result<history::BackupResult, String> {
-    run_history_operation(history_state.inner().clone(), |runtime| {
-        runtime.with_connection(|_| Ok(()))?;
-        let Some(destination) = system_actions::choose_history_backup_destination()? else {
-            return Ok(history::BackupResult::Cancelled {});
-        };
-        runtime.create_backup_at(&destination)
-    })
-    .await
+    let state = history_state.inner().clone();
+    // 弹系统文件框前先校验并释放历史运行时锁，避免选路径期间阻塞剪贴板记录和查询。
+    run_history_operation(state.clone(), |runtime| runtime.with_connection(|_| Ok(()))).await?;
+    let Some(destination) =
+        tauri::async_runtime::spawn_blocking(system_actions::choose_history_backup_destination)
+            .await
+            .map_err(|_| HISTORY_RUNTIME_WORKER_FAILED.to_owned())??
+    else {
+        return Ok(history::BackupResult::Cancelled {});
+    };
+    run_history_operation(state, move |runtime| runtime.create_backup_at(&destination)).await
 }
 
 #[tauri::command]
 async fn prepare_history_restore(
     history_state: State<'_, HistoryRuntimeState>,
 ) -> Result<history::PreparedRestoreResult, String> {
-    run_history_operation(history_state.inner().clone(), |runtime| {
-        runtime.with_connection(|_| Ok(()))?;
-        let Some(source) = system_actions::choose_history_restore_source()? else {
-            return Ok(history::PreparedRestoreResult::Cancelled {});
-        };
+    let state = history_state.inner().clone();
+    run_history_operation(state.clone(), |runtime| runtime.with_connection(|_| Ok(()))).await?;
+    let Some(source) =
+        tauri::async_runtime::spawn_blocking(system_actions::choose_history_restore_source)
+            .await
+            .map_err(|_| HISTORY_RUNTIME_WORKER_FAILED.to_owned())??
+    else {
+        return Ok(history::PreparedRestoreResult::Cancelled {});
+    };
+    run_history_operation(state, move |runtime| {
         runtime.prepare_restore_source(&source)
     })
     .await
@@ -5329,6 +6405,9 @@ fn paste_to_remembered_target(
     };
     let input_ready =
         clipboard_ready && (strategy == PasteStrategy::Direct || elevated_sequence.is_some());
+    if input_ready {
+        allow_target_foreground(identity.process_id);
+    }
     let hidden_window = if should_hide_panel_for_paste(mode, pinned, input_ready) {
         app.get_webview_window("main")
             .filter(|window| window.hide().is_ok())
@@ -5422,7 +6501,7 @@ fn finish_paste_attempt(
 #[tauri::command]
 // Tauri command 保持顶层参数；状态参数由运行时注入，不能打包进前端请求。
 #[allow(clippy::too_many_arguments)]
-fn paste_clipboard_text(
+async fn paste_clipboard_text(
     text: String,
     app: AppHandle,
     internal_writes: State<'_, InternalClipboardWrites>,
@@ -5432,32 +6511,49 @@ fn paste_clipboard_text(
 ) -> Result<PasteResult, String> {
     let started = Instant::now();
     let invocation = PasteInvocation::capture(&app, &paste_target);
-    let expected = ClipboardSnapshot::Text(text.clone());
-    let _access = clipboard_write_access()?;
-    let clipboard_sequence = match write_internal_clipboard(&internal_writes, &expected, || {
-        write_text_to_clipboard(&text)
-    }) {
-        Ok(sequence) => sequence,
-        Err(error) => {
-            return paste_command_error(&metrics_state, "clipboard_write_failed", started, error)
-        }
-    };
-    finish_paste_attempt(
-        &metrics_state,
-        paste_to_remembered_target(
-            &app,
-            &paste_target,
-            invocation,
-            elevated_paste.0.load(Ordering::Relaxed),
-            clipboard_sequence,
-            &expected,
-        ),
-    )
+    let internal_writes = internal_writes.inner().clone();
+    let paste_target = paste_target.inner().clone();
+    let elevated_paste_enabled = elevated_paste.0.load(Ordering::Relaxed);
+    let metrics_state = metrics_state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let expected = ClipboardSnapshot::Text(text.clone());
+        let _paste_guard = paste_operation_access()?;
+        let access = clipboard_write_access()?;
+        let clipboard_sequence = match write_internal_clipboard(&internal_writes, &expected, || {
+            write_text_to_clipboard(&text)
+        }) {
+            Ok(sequence) => sequence,
+            Err(error) => {
+                drop(access);
+                return paste_command_error(
+                    &metrics_state,
+                    "clipboard_write_failed",
+                    started,
+                    error,
+                );
+            }
+        };
+        drop(access);
+        finish_paste_attempt(
+            &metrics_state,
+            paste_to_remembered_target(
+                &app,
+                &paste_target,
+                invocation,
+                elevated_paste_enabled,
+                clipboard_sequence,
+                &expected,
+            ),
+        )
+    })
+    .await
+    .map_err(|_| "文本粘贴后台任务异常结束".to_owned())?
 }
 
 #[tauri::command]
 // Tauri command 保持顶层 camelCase 参数；状态参数由运行时注入，不能打包进前端请求。
-fn paste_clipboard_formats(
+#[allow(clippy::too_many_arguments)]
+async fn paste_clipboard_formats(
     plain_text: String,
     html: Option<String>,
     rtf_base64: Option<String>,
@@ -5468,40 +6564,60 @@ fn paste_clipboard_formats(
 ) -> Result<PasteResult, String> {
     let started = Instant::now();
     let invocation = PasteInvocation::capture(&app, &paste_target);
-    let package = match clipboard_formats::prepare_format_package(
-        &plain_text,
-        html.as_deref(),
-        rtf_base64.as_deref(),
-    ) {
-        Ok(expected) => expected,
-        Err(error) => {
-            return paste_command_error(&metrics_state, "clipboard_payload_invalid", started, error)
-        }
-    };
-    let expected = ClipboardSnapshot::Package(package.clone());
-    let _access = clipboard_write_access()?;
-    let clipboard_sequence = match clipboard_formats::write_format_package(&package) {
-        Ok(sequence) => sequence,
-        Err(error) => {
-            return paste_command_error(&metrics_state, "clipboard_write_failed", started, error)
-        }
-    };
-    finish_paste_attempt(
-        &metrics_state,
-        paste_to_remembered_target(
-            &app,
-            &paste_target,
-            invocation,
-            elevated_paste.0.load(Ordering::Relaxed),
-            clipboard_sequence,
-            &expected,
-        ),
-    )
+    let paste_target = paste_target.inner().clone();
+    let elevated_paste_enabled = elevated_paste.0.load(Ordering::Relaxed);
+    let metrics_state = metrics_state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let package = match clipboard_formats::prepare_format_package(
+            &plain_text,
+            html.as_deref(),
+            rtf_base64.as_deref(),
+        ) {
+            Ok(expected) => expected,
+            Err(error) => {
+                return paste_command_error(
+                    &metrics_state,
+                    "clipboard_payload_invalid",
+                    started,
+                    error,
+                );
+            }
+        };
+        let expected = ClipboardSnapshot::Package(package.clone());
+        let _paste_guard = paste_operation_access()?;
+        let access = clipboard_write_access()?;
+        let clipboard_sequence = match clipboard_formats::write_format_package(&package) {
+            Ok(sequence) => sequence,
+            Err(error) => {
+                drop(access);
+                return paste_command_error(
+                    &metrics_state,
+                    "clipboard_write_failed",
+                    started,
+                    error,
+                );
+            }
+        };
+        drop(access);
+        finish_paste_attempt(
+            &metrics_state,
+            paste_to_remembered_target(
+                &app,
+                &paste_target,
+                invocation,
+                elevated_paste_enabled,
+                clipboard_sequence,
+                &expected,
+            ),
+        )
+    })
+    .await
+    .map_err(|_| "富文本粘贴后台任务异常结束".to_owned())?
 }
 
 #[tauri::command]
 // Tauri command 保持顶层参数；状态参数由运行时注入，不能打包进前端请求。
-fn paste_clipboard_files(
+async fn paste_clipboard_files(
     paths: Vec<String>,
     app: AppHandle,
     paste_target: State<'_, PasteTarget>,
@@ -5510,37 +6626,65 @@ fn paste_clipboard_files(
 ) -> Result<PasteResult, String> {
     let started = Instant::now();
     let invocation = PasteInvocation::capture(&app, &paste_target);
-    let package = match clipboard_formats::prepare_file_package(&paths) {
-        Ok(expected) => expected,
-        Err(error) => {
-            return paste_command_error(&metrics_state, "clipboard_payload_invalid", started, error)
+    let paste_target = paste_target.inner().clone();
+    let elevated_paste_enabled = elevated_paste.0.load(Ordering::Relaxed);
+    let metrics_state = metrics_state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let package = match clipboard_formats::prepare_file_package(&paths) {
+            Ok(expected) => expected,
+            Err(error) => {
+                return paste_command_error(
+                    &metrics_state,
+                    "clipboard_payload_invalid",
+                    started,
+                    error,
+                );
+            }
+        };
+        if let Err(error) = check_file_copy_sources(&paths) {
+            return paste_command_error(
+                &metrics_state,
+                "clipboard_file_source_missing",
+                started,
+                error,
+            );
         }
-    };
-    let expected = ClipboardSnapshot::Package(package.clone());
-    let _access = clipboard_write_access()?;
-    let clipboard_sequence = match clipboard_formats::write_format_package(&package) {
-        Ok(sequence) => sequence,
-        Err(error) => {
-            return paste_command_error(&metrics_state, "clipboard_write_failed", started, error)
-        }
-    };
-    finish_paste_attempt(
-        &metrics_state,
-        paste_to_remembered_target(
-            &app,
-            &paste_target,
-            invocation,
-            elevated_paste.0.load(Ordering::Relaxed),
-            clipboard_sequence,
-            &expected,
-        ),
-    )
+        let expected = ClipboardSnapshot::Package(package.clone());
+        let _paste_guard = paste_operation_access()?;
+        let access = clipboard_write_access()?;
+        let clipboard_sequence = match clipboard_formats::write_format_package(&package) {
+            Ok(sequence) => sequence,
+            Err(error) => {
+                drop(access);
+                return paste_command_error(
+                    &metrics_state,
+                    "clipboard_write_failed",
+                    started,
+                    error,
+                );
+            }
+        };
+        drop(access);
+        finish_paste_attempt(
+            &metrics_state,
+            paste_to_remembered_target(
+                &app,
+                &paste_target,
+                invocation,
+                elevated_paste_enabled,
+                clipboard_sequence,
+                &expected,
+            ),
+        )
+    })
+    .await
+    .map_err(|_| "文件粘贴后台任务异常结束".to_owned())?
 }
 
 #[tauri::command]
 // Tauri command 保持顶层参数；状态参数由运行时注入，不能打包进前端请求。
 #[allow(clippy::too_many_arguments)]
-fn paste_clipboard_image(
+async fn paste_clipboard_image(
     data_url: String,
     app: AppHandle,
     internal_writes: State<'_, InternalClipboardWrites>,
@@ -5550,38 +6694,85 @@ fn paste_clipboard_image(
 ) -> Result<PasteResult, String> {
     let started = Instant::now();
     let invocation = PasteInvocation::capture(&app, &paste_target);
-    let image = match decode_clipboard_image(&data_url) {
-        Ok(image) => image,
-        Err(error) => {
-            return paste_command_error(&metrics_state, "clipboard_payload_invalid", started, error)
-        }
-    };
-    let expected = ClipboardSnapshot::Image {
-        width: image.width,
-        height: image.height,
-        bytes: image.bytes.to_vec(),
-        omitted_formats: Vec::new(),
-    };
-    let _access = clipboard_write_access()?;
-    let clipboard_sequence = match write_internal_clipboard(&internal_writes, &expected, || {
-        write_image_data_to_clipboard(&image)
-    }) {
-        Ok(sequence) => sequence,
-        Err(error) => {
-            return paste_command_error(&metrics_state, "clipboard_write_failed", started, error)
-        }
-    };
-    finish_paste_attempt(
-        &metrics_state,
-        paste_to_remembered_target(
-            &app,
-            &paste_target,
-            invocation,
-            elevated_paste.0.load(Ordering::Relaxed),
-            clipboard_sequence,
-            &expected,
-        ),
-    )
+    let internal_writes = internal_writes.inner().clone();
+    let paste_target = paste_target.inner().clone();
+    let elevated_paste_enabled = elevated_paste.0.load(Ordering::Relaxed);
+    let metrics_state = metrics_state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let decoded = match decode_clipboard_image_with_png(&data_url) {
+            Ok(decoded) => decoded,
+            Err(error) => {
+                return paste_command_error(
+                    &metrics_state,
+                    "clipboard_payload_invalid",
+                    started,
+                    error,
+                );
+            }
+        };
+        #[cfg(target_os = "windows")]
+        let dibv5 = match clipboard_formats::build_dibv5_from_rgba(
+            decoded.width,
+            decoded.height,
+            &decoded.rgba_bytes,
+        ) {
+            Some(dibv5) => dibv5,
+            None => {
+                return paste_command_error(
+                    &metrics_state,
+                    "clipboard_payload_invalid",
+                    started,
+                    "无法构造剪贴板 DIBV5 图片数据".to_owned(),
+                );
+            }
+        };
+        let png_bytes = decoded.png_bytes;
+        let expected = ClipboardSnapshot::Image {
+            width: decoded.width,
+            height: decoded.height,
+            bytes: decoded.rgba_bytes,
+            png_bytes: None,
+            omitted_formats: Vec::new(),
+        };
+        let _paste_guard = paste_operation_access()?;
+        let access = clipboard_write_access()?;
+        let clipboard_sequence = match write_internal_clipboard(&internal_writes, &expected, || {
+            #[cfg(target_os = "windows")]
+            {
+                clipboard_formats::write_image_package(&png_bytes, &dibv5)
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = &png_bytes;
+                write_expected_image_fallback(&expected)
+            }
+        }) {
+            Ok(sequence) => sequence,
+            Err(error) => {
+                drop(access);
+                return paste_command_error(
+                    &metrics_state,
+                    "clipboard_write_failed",
+                    started,
+                    error,
+                );
+            }
+        };
+        drop(access);
+        finish_paste_attempt(
+            &metrics_state,
+            paste_to_remembered_target(
+                &app,
+                &paste_target,
+                invocation,
+                elevated_paste_enabled,
+                clipboard_sequence,
+                &expected,
+            ),
+        )
+    })
+    .await
+    .map_err(|_| "图片粘贴后台任务异常结束".to_owned())?
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -5625,6 +6816,7 @@ pub fn run() {
     let current_window_mode = CurrentWindowMode::default();
     let current_quick_panel_session = CurrentQuickPanelSession::default();
     let quick_panel_pinned = QuickPanelPinned::default();
+    let last_quick_panel_auto_hide = LastQuickPanelAutoHide::default();
     let onboarding_window_active = OnboardingWindowActive::default();
     let paste_target = PasteTarget::default();
     let open_shortcut = parse_configured_shortcut(DEFAULT_GLOBAL_SHORTCUT)
@@ -5650,6 +6842,7 @@ pub fn run() {
         .manage(current_window_mode)
         .manage(current_quick_panel_session)
         .manage(quick_panel_pinned)
+        .manage(last_quick_panel_auto_hide)
         .manage(QrRuntimeState::default())
         .manage(onboarding_window_active)
         .manage(paste_target)
@@ -5700,6 +6893,7 @@ pub fn run() {
                 return Err(std::io::Error::other("OCR 运行时被重复注册").into());
             }
             start_history_maintenance(&history_state).map_err(std::io::Error::other)?;
+            tauri::async_runtime::spawn_blocking(updater::cleanup_stale_update_directories);
             if let Err(error) = app.global_shortcut().register(open_shortcut) {
                 log::warn!("全局快捷键 Ctrl+Shift+V 注册失败: {error}");
             }
@@ -5760,11 +6954,14 @@ pub fn run() {
                         ..
                     } = event
                     {
-                        activate_quick_panel_from_foreground(
-                            tray.app_handle(),
-                            Some(Instant::now()),
-                            true,
-                        );
+                        let app = tray.app_handle();
+                        if app
+                            .state::<LastQuickPanelAutoHide>()
+                            .take_if_recent(Instant::now())
+                        {
+                            return;
+                        }
+                        activate_quick_panel_from_foreground(app, Some(Instant::now()), true);
                     }
                 });
             if let Some(icon) = app.default_window_icon() {
@@ -5789,7 +6986,7 @@ pub fn run() {
                 log::warn!("首次显示前无法应用窗口捕获策略: {error}");
             }
             if !start_hidden {
-                show_quick_panel(app.handle(), None, None, false, None);
+                let _ = show_quick_panel(app.handle(), None, None, false, None);
             }
             log::info!("QuickPaste ready");
             Ok(())
@@ -5816,8 +7013,12 @@ pub fn run() {
                     pinned,
                     onboarding_active,
                     native_window_foreground,
-                ) {
-                    let _ = window.hide();
+                ) && window.hide().is_ok()
+                {
+                    window
+                        .app_handle()
+                        .state::<LastQuickPanelAutoHide>()
+                        .record(Instant::now());
                 }
             }
         })
@@ -5880,8 +7081,15 @@ pub fn run() {
             updater::download_update,
             updater::install_downloaded_update,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                #[cfg(target_os = "windows")]
+                let _ = unhook_foreground_tracking_on_owner_thread();
+                prepare_app_shutdown(app_handle);
+            }
+        });
 }
 
 #[cfg(test)]
@@ -6054,7 +7262,7 @@ mod tests {
             .split_once(".invoke_handler(tauri::generate_handler![")
             .expect("invoke handler source")
             .1
-            .split_once("])\n        .run(")
+            .split_once("])\n        .build(")
             .expect("invoke handler end")
             .0;
         let setup_source = source
@@ -6354,6 +7562,7 @@ mod tests {
                 width: 1,
                 height: 1,
                 bytes: vec![77, 111, 206, 255],
+                png_bytes: None,
                 omitted_formats: Vec::new(),
             },
             Some(SourceAppIdentity {
@@ -6392,6 +7601,7 @@ mod tests {
                     width: 8_193,
                     height: 1,
                     bytes: vec![0; 8_193 * 4],
+                    png_bytes: None,
                     omitted_formats: Vec::new(),
                 },
                 sequence: None,
@@ -6415,6 +7625,7 @@ mod tests {
                 width: usize::MAX,
                 height: 2,
                 bytes: Vec::new(),
+                png_bytes: None,
                 omitted_formats: Vec::new(),
             },
             None,
@@ -6559,9 +7770,17 @@ mod tests {
             icon: Some("foreground-icon".into()),
         };
 
+        let mut foreground_evaluated = false;
         assert_eq!(
-            choose_clipboard_source(Some(clipboard_owner.clone()), Some(foreground)),
+            choose_clipboard_source(Some(clipboard_owner.clone()), || {
+                foreground_evaluated = true;
+                Some(foreground)
+            }),
             Some(clipboard_owner)
+        );
+        assert!(
+            !foreground_evaluated,
+            "clipboard owner hit must skip lazy foreground query"
         );
     }
 
@@ -6770,11 +7989,11 @@ mod tests {
             icon: Some("foreground-icon".into()),
         };
         assert_eq!(
-            choose_clipboard_source(Some(owner.clone()), Some(foreground.clone())),
+            choose_clipboard_source(Some(owner.clone()), || Some(foreground.clone())),
             Some(owner)
         );
         assert_eq!(
-            choose_clipboard_source(None, Some(foreground.clone())),
+            choose_clipboard_source(None, || Some(foreground.clone())),
             Some(foreground)
         );
     }
@@ -8145,6 +9364,7 @@ mod tests {
                     width: 1,
                     height: 1,
                     bytes: vec![1, 2, 3, 255],
+                    png_bytes: None,
                     omitted_formats: Vec::new(),
                 },
                 sequence: None,
@@ -8409,5 +9629,584 @@ mod tests {
         assert!(mark_quit_requested(&requested, 2));
         assert!(!take_pending_quit(&requested, 1));
         assert!(take_pending_quit(&requested, 2));
+    }
+
+    #[test]
+    fn modifier_recheck_waits_for_release_respects_timeout_and_elevated_deadline() {
+        let mut polls = 0usize;
+        assert!(wait_for_modifiers_released_with(
+            Duration::from_millis(200),
+            Some(10_000),
+            || {
+                polls += 1;
+                polls >= 3
+            },
+            || Some(1_000),
+            Duration::from_millis(1),
+        ));
+        assert_eq!(polls, 3);
+
+        let mut timeout_polls = 0usize;
+        assert!(!wait_for_modifiers_released_with(
+            Duration::from_millis(15),
+            None,
+            || {
+                timeout_polls += 1;
+                false
+            },
+            || Some(1_000),
+            Duration::from_millis(3),
+        ));
+        assert!(timeout_polls >= 1);
+
+        let mut deadline_polls = 0usize;
+        assert!(!wait_for_modifiers_released_with(
+            Duration::from_millis(200),
+            Some(1_000),
+            || {
+                deadline_polls += 1;
+                true
+            },
+            || Some(1_000),
+            Duration::from_millis(1),
+        ));
+        assert_eq!(deadline_polls, 0);
+    }
+
+    #[test]
+    fn paste_write_and_settings_commands_offload_and_release_clipboard_lock_before_paste() {
+        let source = include_str!("lib.rs");
+        for command in [
+            "write_clipboard_text",
+            "write_clipboard_image",
+            "write_clipboard_formats",
+            "write_clipboard_files",
+            "save_user_settings",
+            "paste_clipboard_text",
+            "paste_clipboard_formats",
+            "paste_clipboard_files",
+            "paste_clipboard_image",
+        ] {
+            let signature = format!("async fn {command}(");
+            let (_, body_after) = source
+                .split_once(&signature)
+                .unwrap_or_else(|| panic!("expected async command {command}"));
+            let body = body_after
+                .split_once("\n#[tauri::command]")
+                .or_else(|| body_after.split_once("\n#[cfg_attr(mobile"))
+                .map_or(body_after, |(section, _)| section);
+            assert!(
+                body.contains("spawn_blocking("),
+                "{command} must offload blocking work to spawn_blocking"
+            );
+            if command.starts_with("paste_clipboard_") {
+                let drop_offset = body.find("drop(access);").unwrap_or_else(|| {
+                    panic!("{command} must release CLIPBOARD_ACCESS explicitly")
+                });
+                let paste_offset = body
+                    .find("paste_to_remembered_target(")
+                    .unwrap_or_else(|| panic!("{command} must invoke paste_to_remembered_target"));
+                assert!(
+                    drop_offset < paste_offset,
+                    "{command} must drop CLIPBOARD_ACCESS before paste_to_remembered_target"
+                );
+            }
+        }
+
+        let paste_target_fn = source
+            .split_once("fn paste_to_remembered_target(")
+            .expect("paste_to_remembered_target source")
+            .1
+            .split_once("fn paste_command_error(")
+            .expect("paste_to_remembered_target end")
+            .0;
+        let allow_offset = paste_target_fn
+            .find("allow_target_foreground(identity.process_id)")
+            .expect("allow_target_foreground call");
+        let hide_offset = paste_target_fn
+            .find("window.hide()")
+            .expect("window.hide call");
+        assert!(allow_offset < hide_offset);
+    }
+
+    #[test]
+    fn clipboard_read_retry_uses_short_backoff_and_stops_on_first_non_retryable_result() {
+        assert_eq!(
+            CLIPBOARD_READ_RETRY_DELAYS,
+            [
+                Duration::from_millis(15),
+                Duration::from_millis(30),
+                Duration::from_millis(60),
+                Duration::from_millis(100),
+            ]
+        );
+
+        let zero_delays = [Duration::ZERO; 4];
+        let mut attempts = 0usize;
+        let exhausted: ClipboardReadOutcome<u32> =
+            retry_clipboard_snapshot_read_with_delays(&zero_delays, || {
+                attempts += 1;
+                ClipboardReadAttempt::Retryable
+            });
+        assert!(matches!(exhausted, ClipboardReadOutcome::Exhausted));
+        assert_eq!(attempts, zero_delays.len() + 1);
+
+        let mut early_attempts = 0usize;
+        let captured = retry_clipboard_snapshot_read_with_delays(&zero_delays, || {
+            early_attempts += 1;
+            if early_attempts == 2 {
+                ClipboardReadAttempt::Captured {
+                    snapshot: 42_u32,
+                    sequence: Some(7),
+                }
+            } else {
+                ClipboardReadAttempt::Retryable
+            }
+        });
+        assert!(matches!(
+            captured,
+            ClipboardReadOutcome::Captured {
+                snapshot: 42,
+                sequence: Some(7)
+            }
+        ));
+        assert_eq!(early_attempts, 2);
+    }
+
+    #[test]
+    fn clipboard_exhaustion_distinguishes_outcomes_and_never_throttles_drops() {
+        let mut throttle = diagnostics::WarningThrottle::default();
+        let now = Instant::now();
+
+        let superseded =
+            resolve_clipboard_exhaustion(None, Some(10), Some(11), "open-clipboard", now);
+        assert_eq!(superseded.outcome, ClipboardExhaustionOutcome::Superseded);
+        assert!(superseded.next_backoff.is_none());
+        assert!(superseded.retired_sequence.is_none());
+        assert!(!superseded.record_retry_exhausted);
+        assert!(superseded.outcome.should_log(&mut throttle, now));
+
+        let mut backoff = None;
+        for _ in 0..(REQUIRED_FORMAT_FAILURE_LIMIT as usize - 1) {
+            let scheduled = resolve_clipboard_exhaustion(
+                backoff,
+                Some(11),
+                Some(11),
+                "required-format-read",
+                now,
+            );
+            assert_eq!(
+                scheduled.outcome,
+                ClipboardExhaustionOutcome::RetryScheduled
+            );
+            assert!(scheduled.next_backoff.is_some());
+            assert!(scheduled.retired_sequence.is_none());
+            assert!(!scheduled.record_retry_exhausted);
+            assert!(!scheduled.outcome.should_log(&mut throttle, now));
+            backoff = scheduled.next_backoff;
+        }
+
+        let dropped =
+            resolve_clipboard_exhaustion(backoff, Some(11), Some(11), "required-format-read", now);
+        assert_eq!(dropped.outcome, ClipboardExhaustionOutcome::Dropped);
+        assert!(dropped.next_backoff.is_none());
+        assert_eq!(dropped.retired_sequence, Some(11));
+        assert!(dropped.record_retry_exhausted);
+        assert!(
+            dropped.outcome.should_log(&mut throttle, now),
+            "dropped outcome must bypass warning throttle"
+        );
+    }
+
+    #[test]
+    fn native_png_capture_preserves_original_png_bytes_and_computes_v1_rgba_hash() {
+        let rgba = vec![77, 111, 206, 255];
+        let mut raw_png = Vec::new();
+        image::DynamicImage::ImageRgba8(RgbaImage::from_raw(1, 1, rgba.clone()).expect("1x1 rgba"))
+            .write_to(&mut Cursor::new(&mut raw_png), ImageFormat::Png)
+            .expect("encode fixture png");
+        let expected_data_url = format!("data:image/png;base64,{}", STANDARD.encode(&raw_png));
+
+        let payload = snapshot_payload(
+            ClipboardSnapshot::Image {
+                width: 1,
+                height: 1,
+                bytes: rgba.clone(),
+                png_bytes: Some(raw_png),
+                omitted_formats: Vec::new(),
+            },
+            None,
+        )
+        .expect("payload from native png");
+
+        assert_eq!(payload.content, expected_data_url);
+        assert_eq!(
+            payload.image_hash,
+            image_capture_hash(1, 1, &rgba),
+            "native PNG capture must preserve v1 RGBA hash compatibility"
+        );
+    }
+
+    #[test]
+    fn cross_monitor_or_dpi_switch_prepositions_before_resizing() {
+        let primary = (ScreenPoint::new(0, 0), 1.0);
+        let secondary_same_dpi = (ScreenPoint::new(1920, 0), 1.0);
+        let same_origin_hidpi = (ScreenPoint::new(0, 0), 1.5);
+
+        assert!(!should_preposition_before_resize(None, primary));
+        assert!(!should_preposition_before_resize(Some(primary), primary));
+        assert!(should_preposition_before_resize(
+            Some(primary),
+            secondary_same_dpi
+        ));
+        assert!(should_preposition_before_resize(
+            Some(primary),
+            same_origin_hidpi
+        ));
+    }
+
+    #[test]
+    fn executable_icon_cache_key_normalizes_without_touching_disk() {
+        assert_eq!(
+            executable_icon_cache_key(Path::new(r"\\?\C:\Program Files//App\\Tool.EXE")),
+            r"c:\program files\app\tool.exe"
+        );
+        assert_eq!(
+            executable_icon_cache_key(Path::new(r"\\?\UNC\Server\Share\Bin\App.exe\")),
+            r"\\server\share\bin\app.exe"
+        );
+        assert_eq!(
+            executable_icon_cache_key(Path::new(r"C:/NonExistent/Path/App.exe")),
+            r"c:\nonexistent\path\app.exe"
+        );
+    }
+
+    #[test]
+    fn event_driven_clipboard_monitor_timer_clamping_and_power_resume_triggers() {
+        assert_eq!(clipboard_monitor_next_timer_ms(None), None);
+        assert_eq!(
+            clipboard_monitor_next_timer_ms(Some(Duration::ZERO)),
+            Some(10)
+        );
+        assert_eq!(
+            clipboard_monitor_next_timer_ms(Some(Duration::from_millis(800))),
+            Some(800)
+        );
+        assert_eq!(
+            clipboard_monitor_next_timer_ms(Some(Duration::from_secs(120))),
+            Some(60_000)
+        );
+
+        assert!(power_broadcast_triggers_clipboard_recheck(
+            PBT_APMRESUMESUSPEND_EVENT
+        ));
+        assert!(power_broadcast_triggers_clipboard_recheck(
+            PBT_APMRESUMEAUTOMATIC_EVENT
+        ));
+        assert!(!power_broadcast_triggers_clipboard_recheck(0x0004));
+
+        let now = Instant::now();
+        let backoff = ClipboardReadBackoff::after_failure(None, Some(9), "open-clipboard", now)
+            .expect("backoff scheduled");
+        assert!(backoff.remaining_delay(now) >= Duration::from_millis(10));
+        assert!(backoff.remaining_delay(now) <= CLIPBOARD_READ_BACKOFF[0]);
+    }
+
+    #[test]
+    fn tray_left_click_is_suppressed_immediately_after_quick_panel_auto_hide() {
+        let now = Instant::now();
+        assert!(!tray_click_suppressed_by_recent_auto_hide(None, now));
+        assert!(tray_click_suppressed_by_recent_auto_hide(
+            Some(now),
+            now + Duration::from_millis(50)
+        ));
+        assert!(!tray_click_suppressed_by_recent_auto_hide(
+            Some(now),
+            now + TRAY_CLICK_AFTER_AUTO_HIDE_DEBOUNCE
+        ));
+
+        let state = LastQuickPanelAutoHide::default();
+        state.record(now);
+        assert!(state.take_if_recent(now + Duration::from_millis(80)));
+        // 抑制一次后立即清除，避免吞掉用户紧接着的主动点击。
+        assert!(!state.take_if_recent(now + Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn paste_clipboard_files_and_history_dialogs_follow_round2_safety_contracts() {
+        let source = include_str!("lib.rs");
+
+        let paste_files = source
+            .split_once("async fn paste_clipboard_files(")
+            .expect("paste_clipboard_files source")
+            .1
+            .split_once("async fn paste_clipboard_image(")
+            .expect("paste_clipboard_files end")
+            .0;
+        let source_check = paste_files
+            .find("check_file_copy_sources(&paths)")
+            .expect("paste_clipboard_files must validate source files");
+        let write_access = paste_files
+            .find("clipboard_write_access()")
+            .expect("paste_clipboard_files must acquire write access");
+        assert!(source_check < write_access);
+
+        for command in ["create_history_backup", "prepare_history_restore"] {
+            let body = source
+                .split_once(&format!("async fn {command}("))
+                .expect("history dialog command")
+                .1
+                .split_once("\n}\n")
+                .expect("history dialog command end")
+                .0;
+            // 验证先释放连接检查锁，再无跨线程 owner 弹文件框，最后再加锁执行备份/恢复。
+            assert_eq!(body.matches("run_history_operation(").count(), 2);
+            assert!(!body.contains("_with_owner"));
+            assert!(!body.contains("owner_hwnd"));
+        }
+
+        let shutdown = source
+            .split_once("fn prepare_app_shutdown(")
+            .expect("prepare_app_shutdown source")
+            .1
+            .split_once("fn flush_acceptance_metrics(")
+            .expect("prepare_app_shutdown end")
+            .0;
+        assert!(shutdown.contains("stop_foreground_tracking(app);"));
+        assert!(shutdown.contains("stop_clipboard_monitor();"));
+
+        let activate = source
+            .split_once("fn activate_quick_panel_from_foreground(")
+            .expect("activate_quick_panel_from_foreground source")
+            .1
+            .split_once("fn show_main_window(")
+            .expect("activate_quick_panel_from_foreground end")
+            .0;
+        assert!(activate.contains("nudge_clipboard_monitor();"));
+        assert!(activate.contains("capture_foreground_paste_target_cached("));
+    }
+
+    #[test]
+    fn monitor_reentrant_trigger_queues_recheck_without_mutable_aliasing() {
+        let state = MonitorWindowState::new(0usize);
+        let reentered = std::cell::Cell::new(false);
+        drive_monitor_reentrant_trigger(&state, |count| {
+            *count += 1;
+            if *count == 1 {
+                // 模拟在 process_pending 期间同步收到另一条剪贴板消息重入 wndproc。
+                drive_monitor_reentrant_trigger(&state, |_| {
+                    panic!("重入调用不应在外层借用期间直接进入回调");
+                });
+                reentered.set(true);
+            }
+            true
+        });
+        assert!(reentered.get());
+        assert_eq!(*state.processor.borrow(), 2);
+        assert!(!state.recheck_pending.get());
+
+        // 若回调返回 false（模拟窗口在回调期间销毁），即便存在挂起重查也必须立刻停止。
+        let destroyed_state = MonitorWindowState::new(0usize);
+        drive_monitor_reentrant_trigger(&destroyed_state, |count| {
+            *count += 1;
+            drive_monitor_reentrant_trigger(&destroyed_state, |_| {
+                panic!("重入调用不应在销毁路径直接进入回调");
+            });
+            false
+        });
+        assert_eq!(*destroyed_state.processor.borrow(), 1);
+        assert!(!destroyed_state.recheck_pending.get());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn native_png_decode_failure_returns_ignored_without_arboard_fallback() {
+        let invalid = complete_windows_native_png_read(
+            clipboard_formats::FormatPackage::default(),
+            Some(42),
+            clipboard_formats::WindowsClipboardPngRead::Captured {
+                png: b"not-a-valid-png".to_vec(),
+                sequence: Some(42),
+            },
+            || Some(42),
+        );
+        match invalid {
+            NativePngFallbackOutcome::Done(ClipboardReadAttempt::Ignored { package, sequence }) => {
+                assert_eq!(sequence, Some(42));
+                assert_eq!(
+                    package.omitted_formats,
+                    vec![clipboard_formats::ClipboardFormatKind::Image]
+                );
+            }
+            _ => panic!("损坏的原生 PNG 必须直接忽略，不得回退到无限制 arboard"),
+        }
+
+        let oversized = complete_windows_native_png_read(
+            clipboard_formats::FormatPackage::default(),
+            Some(43),
+            clipboard_formats::WindowsClipboardPngRead::Captured {
+                png: vec![0_u8; clipboard_formats::MAX_CLIPBOARD_IMAGE_SOURCE_BYTES + 1],
+                sequence: Some(43),
+            },
+            || Some(43),
+        );
+        assert!(matches!(
+            oversized,
+            NativePngFallbackOutcome::Done(ClipboardReadAttempt::Ignored {
+                sequence: Some(43),
+                ..
+            })
+        ));
+
+        let absent = complete_windows_native_png_read(
+            clipboard_formats::FormatPackage::default(),
+            Some(44),
+            clipboard_formats::WindowsClipboardPngRead::Absent,
+            || Some(44),
+        );
+        assert!(matches!(
+            absent,
+            NativePngFallbackOutcome::FallbackToArboard(_)
+        ));
+
+        let mut valid_png = Vec::new();
+        PngEncoder::new_with_quality(&mut valid_png, PngCompressionType::Fast, PngFilterType::Sub)
+            .write_image(&[10, 20, 30, 255], 1, 1, image::ExtendedColorType::Rgba8)
+            .expect("encode 1x1 png");
+        let captured = complete_windows_native_png_read(
+            clipboard_formats::FormatPackage::default(),
+            Some(45),
+            clipboard_formats::WindowsClipboardPngRead::Captured {
+                png: valid_png.clone(),
+                sequence: Some(45),
+            },
+            || Some(45),
+        );
+        match captured {
+            NativePngFallbackOutcome::Done(ClipboardReadAttempt::Captured {
+                snapshot:
+                    ClipboardSnapshot::Image {
+                        width: 1,
+                        height: 1,
+                        png_bytes: Some(png),
+                        ..
+                    },
+                sequence: Some(45),
+            }) => assert_eq!(png, valid_png),
+            _ => panic!("合法原生 PNG 应直接捕获并保留原始字节"),
+        }
+    }
+
+    #[test]
+    fn cross_dpi_window_geometry_steps_presize_on_target_monitor_before_authoritative_pass() {
+        assert_eq!(
+            window_geometry_steps(true),
+            &[
+                WindowGeometryStep::PreClearMinSize,
+                WindowGeometryStep::PrePosition,
+                WindowGeometryStep::PreSize,
+                WindowGeometryStep::SetMinSize,
+                WindowGeometryStep::SetSize,
+                WindowGeometryStep::SetPosition,
+            ]
+        );
+        assert_eq!(
+            window_geometry_steps(false),
+            &[
+                WindowGeometryStep::SetMinSize,
+                WindowGeometryStep::SetSize,
+                WindowGeometryStep::SetPosition,
+            ]
+        );
+    }
+
+    #[test]
+    fn audit_round_hardening_contracts_for_monitor_dialogs_hooks_and_paste_locks() {
+        let lib_source = include_str!("lib.rs");
+        let actions_source = include_str!("system_actions.rs");
+
+        // 1 & 2. 事件驱动监听窗口必须为隐藏顶层工具窗口，禁止 HWND_MESSAGE，且完整清理 GWLP_USERDATA 与异常退出。
+        let monitor_fn = lib_source
+            .split_once("fn run_windows_event_driven_clipboard_monitor(")
+            .expect("monitor function")
+            .1
+            .split_once("fn start_clipboard_monitor(")
+            .expect("monitor function end")
+            .0;
+        assert!(monitor_fn.contains("WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE"));
+        assert!(!monitor_fn.contains("Some(HWND_MESSAGE)"));
+        assert!(!monitor_fn.contains("HWND_MESSAGE,"));
+        assert!(monitor_fn.contains("drive_monitor_reentrant_trigger("));
+        assert!(monitor_fn.contains("IsWindow(Some(hwnd)).as_bool()"));
+        assert!(
+            monitor_fn
+                .matches("SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);")
+                .count()
+                >= 2
+        );
+
+        // 3. 文件对话框在独立 STA 线程全部使用 dialog.Show(None)，不存在跨线程 owner_hwnd。
+        assert!(actions_source.matches("dialog.Show(None)").count() >= 3);
+        assert!(!actions_source.contains("owner_hwnd"));
+
+        // 6. UnhookWinEvent 必须绑定安装线程并在主线程退出事件兜底。
+        let hook_section = lib_source
+            .split_once("static FOREGROUND_EVENT_HOOK_THREAD_ID")
+            .expect("hook thread id")
+            .1
+            .split_once("fn recent_external_target(")
+            .expect("hook section end")
+            .0;
+        assert!(hook_section.contains("GetCurrentThreadId()"));
+        assert!(hook_section.contains("run_on_main_thread("));
+        let exit_section = lib_source
+            .split_once("if let tauri::RunEvent::Exit = event")
+            .expect("RunEvent::Exit")
+            .1;
+        assert!(exit_section.contains("unhook_foreground_tracking_on_owner_thread()"));
+
+        // 9. 纯文本写入走内部自写标记；提权复核加锁；4 条粘贴命令先取 PASTE_OPERATION 再取 CLIPBOARD_ACCESS。
+        let write_text_fn = lib_source
+            .split_once("fn write_text_to_clipboard(")
+            .expect("write_text_to_clipboard")
+            .1
+            .split_once("async fn write_clipboard_image(")
+            .expect("write_text_to_clipboard end")
+            .0;
+        assert!(write_text_fn.contains("clipboard_formats::write_plain_text_internal(text)"));
+
+        let verify_elevated = lib_source
+            .split_once("fn verified_elevated_clipboard_sequence(")
+            .expect("verified_elevated_clipboard_sequence")
+            .1
+            .split_once("fn retry_clipboard_write")
+            .expect("verified_elevated_clipboard_sequence end")
+            .0;
+        assert!(verify_elevated.contains("clipboard_write_access()"));
+
+        for paste_cmd in [
+            "async fn paste_clipboard_text(",
+            "async fn paste_clipboard_formats(",
+            "async fn paste_clipboard_files(",
+            "async fn paste_clipboard_image(",
+        ] {
+            let body = lib_source
+                .split_once(paste_cmd)
+                .expect("paste command")
+                .1
+                .split_once("\n}\n")
+                .expect("paste command end")
+                .0;
+            let paste_pos = body
+                .find("paste_operation_access()?")
+                .expect("paste command must acquire PASTE_OPERATION");
+            let clip_pos = body
+                .find("clipboard_write_access()?")
+                .expect("paste command must acquire CLIPBOARD_ACCESS");
+            assert!(
+                paste_pos < clip_pos,
+                "{paste_cmd} must acquire PASTE_OPERATION before CLIPBOARD_ACCESS"
+            );
+        }
     }
 }

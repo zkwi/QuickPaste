@@ -244,7 +244,11 @@ describe('SnippetEditor', () => {
     }))
     expect(wrapper.emitted('save')).toBeUndefined()
     expect(wrapper.emitted('cancel')).toBeUndefined()
-    await editor.trigger('compositionend')
+    await editor.trigger('compositioncancel')
+
+    await editor.trigger('compositionstart')
+    title.element.dispatchEvent(new FocusEvent('blur', { bubbles: false }))
+    await wrapper.vm.$nextTick()
 
     const selectAll = new KeyboardEvent('keydown', {
       key: 'a', ctrlKey: true, bubbles: true, cancelable: true,

@@ -7,6 +7,7 @@ export interface HighlightSegment {
 
 export interface SearchHighlighter {
   readonly hasTerms: boolean
+  hasMatch: (text: string) => boolean
   segments: (text: string) => HighlightSegment[]
   preview: (text: string) => string
 }
@@ -54,15 +55,80 @@ function normalizedTextWithOffsets(text: string): NormalizedText {
   return cacheNormalizedText(text, { normalized, originalRanges })
 }
 
-function lowerBound(values: number[], target: number): number {
-  let left = 0
-  let right = values.length
-  while (left < right) {
-    const middle = Math.floor((left + right) / 2)
-    if (values[middle] < target) left = middle + 1
-    else right = middle
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff
+}
+
+function stepCodePointForward(text: string, index: number): number {
+  if (index >= text.length) return text.length
+  if (index + 1 < text.length
+    && isHighSurrogate(text.charCodeAt(index))
+    && isLowSurrogate(text.charCodeAt(index + 1))) {
+    return index + 2
   }
-  return left
+  return index + 1
+}
+
+function stepCodePointBackward(text: string, index: number): number {
+  if (index <= 0) return 0
+  if (index >= 2
+    && isLowSurrogate(text.charCodeAt(index - 1))
+    && isHighSurrogate(text.charCodeAt(index - 2))) {
+    return index - 2
+  }
+  return index - 1
+}
+
+function alignBoundaryStart(text: string, index: number): number {
+  if (index <= 0) return 0
+  if (index >= text.length) return text.length
+  if (isLowSurrogate(text.charCodeAt(index)) && isHighSurrogate(text.charCodeAt(index - 1))) {
+    return index - 1
+  }
+  return index
+}
+
+function alignBoundaryEnd(text: string, index: number): number {
+  if (index <= 0) return 0
+  if (index >= text.length) return text.length
+  if (isLowSurrogate(text.charCodeAt(index)) && isHighSurrogate(text.charCodeAt(index - 1))) {
+    return index + 1
+  }
+  return index
+}
+
+function countCodePoints(text: string, start: number, end: number): number {
+  let count = 0
+  let cursor = start
+  while (cursor < end) {
+    cursor = stepCodePointForward(text, cursor)
+    count += 1
+  }
+  return count
+}
+
+function retreatCodePoints(text: string, start: number, maxSteps: number): { index: number; steps: number } {
+  let index = start
+  let steps = 0
+  while (index > 0 && steps < maxSteps) {
+    index = stepCodePointBackward(text, index)
+    steps += 1
+  }
+  return { index, steps }
+}
+
+function advanceCodePoints(text: string, start: number, maxSteps: number): { index: number; steps: number } {
+  let index = start
+  let steps = 0
+  while (index < text.length && steps < maxSteps) {
+    index = stepCodePointForward(text, index)
+    steps += 1
+  }
+  return { index, steps }
 }
 
 export function createSearchHighlighter(query: string): SearchHighlighter {
@@ -124,6 +190,10 @@ export function createSearchHighlighter(query: string): SearchHighlighter {
     return cacheValue(matchedRangeCache, text, merged)
   }
 
+  function hasMatch(text: string): boolean {
+    return matchingRanges(text).length > 0
+  }
+
   function segments(text: string): HighlightSegment[] {
     const ranges = matchingRanges(text)
     if (ranges.length === 0) return [{ text, matched: false }]
@@ -148,25 +218,32 @@ export function createSearchHighlighter(query: string): SearchHighlighter {
     const firstMatch = matchingRanges(text)[0]
     if (!firstMatch) return cacheValue(previewTextCache, text, text)
 
-    const offsets = [0]
-    for (const character of text) offsets.push(offsets.at(-1)! + character.length)
-
-    const matchStart = lowerBound(offsets, firstMatch.start)
-    const matchEnd = lowerBound(offsets, firstMatch.end)
-    const matchLength = Math.max(1, matchEnd - matchStart)
+    const matchStart = alignBoundaryStart(text, firstMatch.start)
+    const matchEnd = alignBoundaryEnd(text, firstMatch.end)
+    const matchLength = Math.max(1, countCodePoints(text, matchStart, matchEnd))
     const windowSize = Math.max(SEARCH_PREVIEW_CODE_POINTS, matchLength + SEARCH_PREVIEW_CONTEXT_BEFORE * 2)
-    if (offsets.length - 1 <= windowSize) return cacheValue(previewTextCache, text, text)
+    if (text.length <= windowSize) return cacheValue(previewTextCache, text, text)
 
-    let start = Math.max(0, matchStart - SEARCH_PREVIEW_CONTEXT_BEFORE)
-    const end = Math.min(offsets.length - 1, Math.max(matchEnd, start + windowSize))
-    if (end - start < windowSize) start = Math.max(0, end - windowSize)
+    const before = retreatCodePoints(text, matchStart, SEARCH_PREVIEW_CONTEXT_BEFORE)
+    let startIndex = before.index
+    const remainingAfter = Math.max(0, windowSize - before.steps - matchLength)
+    const after = advanceCodePoints(text, matchEnd, remainingAfter)
+    const endIndex = after.index
+    const covered = before.steps + matchLength + after.steps
+    if (endIndex === text.length && covered < windowSize && startIndex > 0) {
+      startIndex = retreatCodePoints(text, startIndex, windowSize - covered).index
+    }
+    if (startIndex === 0 && endIndex === text.length) {
+      return cacheValue(previewTextCache, text, text)
+    }
 
-    const result = `${start > 0 ? '…' : ''}${text.slice(offsets[start], offsets[end])}${end < offsets.length - 1 ? '…' : ''}`
+    const result = `${startIndex > 0 ? '…' : ''}${text.slice(startIndex, endIndex)}${endIndex < text.length ? '…' : ''}`
     return cacheValue(previewTextCache, text, result)
   }
 
   return {
     hasTerms: terms.length > 0,
+    hasMatch,
     segments,
     preview,
   }

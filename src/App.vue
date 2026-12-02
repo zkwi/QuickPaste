@@ -56,7 +56,7 @@ import {
   type StoredSettings,
   type Theme,
 } from './domain/settings'
-import { createSearchHighlighter, type SearchHighlighter } from './domain/searchHighlight'
+import { createSearchHighlighter, type HighlightSegment, type SearchHighlighter } from './domain/searchHighlight'
 import { isSafeExternalUrl } from './domain/externalLink'
 import { parseQuickSearch, suggestSourceApps } from './domain/quickSearch'
 import {
@@ -125,6 +125,10 @@ import {
   recognizeNativeClipImage,
   setNativeClipboardOcrEnabled,
 } from './platform/ocr'
+import {
+  clearClipThumbnailCache,
+  evictClipThumbnailById,
+} from './platform/thumbnailCache'
 import { acknowledgeQuickPanelFirstFrame } from './platform/metrics'
 import { detectNativeClipQr } from './platform/qr'
 import { getLaunchAtStartup, loadPortableSettings, savePortableSettings, setCaptureExclusions, setElevatedPasteEnabled, setGlobalShortcut, setScreenCaptureProtection } from './platform/settings'
@@ -144,14 +148,14 @@ import SettingsPanel from './components/SettingsPanel.vue'
 import ClipPreview from './components/ClipPreview.vue'
 import ConfirmDialog from './components/ConfirmDialog.vue'
 import QuickPanel from './components/QuickPanel.vue'
-import type { QuickPanelHelpers } from './components/QuickPanel.types'
+import type { QuickClipRowView, QuickPanelHelpers } from './components/QuickPanel.types'
 import LibraryManager from './components/LibraryManager.vue'
-import type { LibraryManagerHelpers, LibrarySection, ManagerCollectionFilter } from './components/LibraryManager.types'
+import type { LibraryManagerHelpers, LibrarySection, ManagerClipRowView, ManagerCollectionFilter } from './components/LibraryManager.types'
 import OnboardingDialog from './components/OnboardingDialog.vue'
 import { ONBOARDING_SAMPLE_ID, useOnboarding } from './composables/useOnboarding'
 import { useNativeSettingsSync } from './composables/useNativeSettingsSync'
 import { useStorageOperations } from './composables/useStorageOperations'
-import { useNativeHistory, type NativeQueryDescriptor } from './composables/useNativeHistory'
+import { descriptorQueryKey, useNativeHistory, type NativeQueryDescriptor } from './composables/useNativeHistory'
 import { useGlobalKeyboard } from './composables/useGlobalKeyboard'
 
 type AppView = 'quick' | 'library'
@@ -171,7 +175,7 @@ interface ClipContextMenuState {
 
 interface PendingRetentionChange {
   value: FiniteRetentionPeriod
-  removedCount: number
+  removedCount: number | null
 }
 
 interface SerializedManagerOperationOptions {
@@ -188,6 +192,7 @@ interface CollectionEditorState {
 interface PermanentSnippetDeleteTarget {
   id: string
   title: string
+  surface: ClipFocusSurface
 }
 
 // 品牌重命名不改已有持久化 key，避免 WebView/浏览器模式中的设置和演示历史失效。
@@ -203,6 +208,13 @@ const DELETE_UNDO_TIMEOUT_MS = 6_000
 const EVENT_SUBSCRIPTION_ATTEMPTS = 3
 const DIRECT_PASTE_ITEM_COUNT = 10
 const NATIVE_HISTORY_PAGE_SIZE = 50
+const UNFILTERED_NATIVE_QUERY_KEY = historyQueryKey(normalizeHistoryQuery({
+  text: '',
+  kinds: [],
+  sourceApps: [],
+  collection: { mode: 'any' },
+  limit: NATIVE_HISTORY_PAGE_SIZE,
+}))
 const nativeRuntime = isTauriRuntime()
 
 function writeStoredValue(key: string, value: unknown): void {
@@ -241,10 +253,15 @@ const storedSettings = readStoredSettings()
 const storedRetentionPeriod = retentionPeriodForPolicy(storedSettings.historyPolicy)
 const items = ref<ClipboardItem[]>(pruneExpiredClips(readStoredItems(), storedRetentionPeriod))
 const knownSourceApps = ref(suggestSourceApps(items.value.map((clip) => clip.sourceApp), '', 200))
+const knownSourceAppKeys = new Set(
+  knownSourceApps.value.map((app) => app.normalize('NFKC').toLocaleLowerCase().trim()),
+)
 const query = ref('')
 const quickSourceFilter = ref('')
 const sourceSuggestionIndex = ref(0)
 const managerQuery = ref('')
+const committedQuickHighlightText = ref('')
+const committedManagerHighlightText = ref('')
 const managerKinds = ref<ClipKind[]>([])
 const managerCollectionFilter = ref<ManagerCollectionFilter>('any')
 let lastManagerSection: Exclude<LibrarySection, 'settings'> = 'all'
@@ -267,7 +284,9 @@ const snippetLoading = ref(false)
 const activeFilter = ref<ClipKindFilter>('all')
 const selectedId = ref(items.value[0]?.id ?? '')
 const previewId = ref<string | null>(null)
+const appStage = ref<HTMLElement | null>(null)
 const quickPanel = ref<InstanceType<typeof QuickPanel> | null>(null)
+const libraryManager = ref<InstanceType<typeof LibraryManager> | null>(null)
 const hoverPreviewClip = ref<ClipboardItem | null>(null)
 const qrScanState = ref<'idle' | 'scanning' | 'complete'>('idle')
 const qrResults = ref<string[]>([])
@@ -282,6 +301,10 @@ const quitSubscriptionReady = ref(true)
 const isComposing = ref(false)
 const quickSearchComposing = ref(false)
 const managerSearchComposing = ref(false)
+const sensitiveAppComposing = ref(false)
+const collectionNameComposing = ref(false)
+const managerBulkDeleteConfirmOpen = ref(false)
+const nativeAllHistoryCount = ref<number | null>(null)
 const currentView = ref<AppView>('quick')
 const librarySection = ref<LibrarySection>('all')
 const theme = ref<Theme>(storedSettings.theme)
@@ -364,6 +387,8 @@ let windowModeGeneration = 0
 let activeQuickSessionId = 0
 let quickFirstFrameGeneration = 0
 let quickFirstFrameAcknowledgedSessionId = 0
+let savedQuickListScrollTop = 0
+let pendingSearchPasteGeneration = 0
 const nativeSettingsReady = ref(!nativeRuntime)
 const {
   onboardingCompleted,
@@ -447,6 +472,7 @@ const {
   totalCount: nativeHistoryTotalCount,
   pageLoading: nativeHistoryPageLoading,
   refreshGeneration: nativeHistoryRefreshGeneration,
+  searching: nativeHistorySearching,
   pendingUpserts: pendingNativeUpserts,
   invalidateQuery: invalidateNativeHistoryQuery,
   isCurrentGeneration: isCurrentNativeHistoryGeneration,
@@ -455,6 +481,8 @@ const {
   queryWithRetry: queryHistoryWithRetry,
   applyPageState: commitNativeHistoryPageState,
   runQuery: runNativeHistoryQuery,
+  hasPendingSearch: hasPendingNativeHistorySearch,
+  settlePendingSearch: settlePendingNativeHistorySearch,
   cancelSearchRefresh: cancelNativeHistorySearchRefresh,
   scheduleSearchRefresh: scheduleNativeHistorySearchRefresh,
   queueRefresh: queueNativeHistoryRefresh,
@@ -521,6 +549,7 @@ const {
   acquireLease: acquireStorageOperationLease,
   releaseLease: releaseStorageOperationLease,
   beforeRestore: async () => {
+    clearClipThumbnailCache()
     invalidateStoredOcrPump()
     ocrCoordinator.invalidate()
     return invalidateNativeClipboardOcr()
@@ -556,35 +585,30 @@ const visibleItems = computed(() => nativeRuntime
       ...(quickSearchIntent.value.permanent ? { permanent: true } : {}),
     }))
 
-const directSearchHighlighter = computed(() => createSearchHighlighter(quickSearchIntent.value.text))
-const managerSearchHighlighter = computed(() => createSearchHighlighter(managerQuery.value))
+const directSearchHighlighter = computed(() => createSearchHighlighter(committedQuickHighlightText.value))
+const managerSearchHighlighter = computed(() => createSearchHighlighter(committedManagerHighlightText.value))
 
-function highlightSegments(text: string) {
-  return directSearchHighlighter.value.segments(text)
+watch(() => quickSearchIntent.value.text, (text) => {
+  if (!quickSearchComposing.value) committedQuickHighlightText.value = text
+}, { immediate: true })
+
+function hasVisibleSearchMatch(clip: ClipboardItem, highlighter: SearchHighlighter): boolean {
+  if (!highlighter.hasTerms) return false
+  return highlighter.hasMatch(clip.title)
+    || highlighter.hasMatch(clip.content)
+    || highlighter.hasMatch(clip.sourceApp)
 }
 
-function managerHighlightSegments(text: string) {
-  return managerSearchHighlighter.value.segments(text)
-}
-
-function hasVisibleSearchMatch(clip: ClipboardItem, manager = false): boolean {
-  const highlighter = manager ? managerSearchHighlighter.value : directSearchHighlighter.value
-  return [clip.title, clip.content, clip.sourceApp]
-    .some((text) => highlighter.segments(text).some((segment) => segment.matched))
-}
-
-function isOcrOnlyMatch(clip: ClipboardItem, manager = false): boolean {
-  const highlighter = manager ? managerSearchHighlighter.value : directSearchHighlighter.value
+function isOcrOnlyMatch(clip: ClipboardItem, highlighter: SearchHighlighter): boolean {
   return nativeRuntime && historyMatchBadge(clip, highlighter.hasTerms) === 'ocr'
 }
 
-function isPhoneticOnlyMatch(clip: ClipboardItem, manager = false): boolean {
-  const highlighter = manager ? managerSearchHighlighter.value : directSearchHighlighter.value
+function isPhoneticOnlyMatch(clip: ClipboardItem, highlighter: SearchHighlighter): boolean {
+  if (!highlighter.hasTerms) return false
   if (nativeRuntime && clip.payloadLoaded === false) {
     return historyMatchBadge(clip, highlighter.hasTerms) === 'index'
   }
-  return highlighter.hasTerms
-    && !hasVisibleSearchMatch(clip, manager)
+  return !hasVisibleSearchMatch(clip, highlighter)
 }
 
 function hasMissingFiles(clip: ClipboardItem): boolean {
@@ -607,6 +631,18 @@ function ocrStatusLabel(clip: ClipboardItem): string {
   return t('ocrFailed')
 }
 
+function isTitleRepeatingContent(title: string, content: string): boolean {
+  if (!title || title === content || content.startsWith(title) || title.startsWith(content)) {
+    return true
+  }
+  const comparableTitle = title.normalize('NFKC').toLocaleLowerCase().replace(/\s+/g, ' ')
+  const comparableContent = content.normalize('NFKC').toLocaleLowerCase().replace(/\s+/g, ' ')
+  return !comparableTitle
+    || comparableTitle === comparableContent
+    || comparableContent.startsWith(comparableTitle)
+    || comparableTitle.startsWith(comparableContent)
+}
+
 function clipSummaryText(
   clip: ClipboardItem,
   highlighter: SearchHighlighter,
@@ -617,15 +653,13 @@ function clipSummaryText(
   const content = clip.content.trim()
   if (!content) return title
 
-  const titleMatches = highlighter.segments(title).some((segment) => segment.matched)
-  const contentMatches = highlighter.segments(content).some((segment) => segment.matched)
   if (highlighter.hasTerms && !phoneticOnly) {
+    const titleMatches = highlighter.hasMatch(title)
+    const contentMatches = highlighter.hasMatch(content)
     if (titleMatches && !contentMatches) return highlighter.preview(title)
     if (!titleMatches && !contentMatches) return title || highlighter.preview(content)
     if (preserveDistinctTitle && title && clip.kind !== 'image' && clip.kind !== 'link' && clip.kind !== 'file') {
-      const comparableTitle = title.normalize('NFKC').toLocaleLowerCase().replace(/\s+/g, ' ')
-      const comparableContent = content.normalize('NFKC').toLocaleLowerCase().replace(/\s+/g, ' ')
-      if (!comparableContent.startsWith(comparableTitle) && !comparableTitle.startsWith(comparableContent)) {
+      if (!isTitleRepeatingContent(title, content)) {
         return `${title} · ${highlighter.preview(content)}`
       }
     }
@@ -640,22 +674,54 @@ function clipSummaryText(
       : highlighter.preview(content)
   }
 
-  const comparableTitle = title.normalize('NFKC').toLocaleLowerCase().replace(/\s+/g, ' ')
-  const comparableContent = content.normalize('NFKC').toLocaleLowerCase().replace(/\s+/g, ' ')
-  const titleRepeatsContent = !comparableTitle
-    || comparableTitle === comparableContent
-    || comparableContent.startsWith(comparableTitle)
-    || comparableTitle.startsWith(comparableContent)
-  return titleRepeatsContent ? highlighter.preview(content) : `${title} · ${highlighter.preview(content)}`
+  return isTitleRepeatingContent(title, content)
+    ? highlighter.preview(content)
+    : `${title} · ${highlighter.preview(content)}`
 }
 
-function quickClipText(clip: ClipboardItem): string {
-  return clipSummaryText(clip, directSearchHighlighter.value, isPhoneticOnlyMatch(clip))
+function buildClipRowView(
+  clip: ClipboardItem,
+  highlighter: SearchHighlighter,
+  preserveDistinctTitle: boolean,
+): QuickClipRowView & ManagerClipRowView {
+  const ocrOnly = isOcrOnlyMatch(clip, highlighter)
+  const phoneticOnly = !ocrOnly && isPhoneticOnlyMatch(clip, highlighter)
+  const summaryText = clipSummaryText(clip, highlighter, phoneticOnly, preserveDistinctTitle)
+  const contentSegments: HighlightSegment[] = highlighter.hasTerms
+    ? highlighter.segments(summaryText)
+    : [{ text: summaryText, matched: false }]
+  const sourceSegments: HighlightSegment[] = highlighter.hasTerms
+    ? highlighter.segments(clip.sourceApp)
+    : [{ text: clip.sourceApp, matched: false }]
+
+  let badgeKind: 'ocr' | 'phonetic' | 'ocrStatus' | null = null
+  let badgeText = ''
+  if (ocrOnly) {
+    badgeKind = 'ocr'
+    badgeText = t('ocrMatch')
+  } else if (phoneticOnly) {
+    badgeKind = 'phonetic'
+    badgeText = t(nativeRuntime ? 'indexMatch' : 'pinyinMatch')
+  } else if (clip.kind === 'image' && clip.ocrStatus) {
+    badgeKind = 'ocrStatus'
+    badgeText = ocrStatusLabel(clip)
+  }
+
+  return {
+    clip,
+    contentSegments,
+    sourceSegments,
+    badgeKind,
+    badgeText,
+    missingFilesLabel: hasMissingFiles(clip) ? fileAvailabilityLabel(clip) : null,
+  }
 }
 
-function managerClipText(clip: ClipboardItem): string {
-  return clipSummaryText(clip, managerSearchHighlighter.value, isPhoneticOnlyMatch(clip, true), true)
-}
+const quickClipRows = computed<QuickClipRowView[]>(() => {
+  const highlighter = directSearchHighlighter.value
+  void locale.value
+  return visibleItems.value.map((clip) => buildClipRowView(clip, highlighter, false))
+})
 
 const selectedIndex = computed(() => visibleItems.value.findIndex((clip) => clip.id === selectedId.value))
 const selectedClip = computed(() => visibleItems.value.find((clip) => clip.id === selectedId.value) ?? null)
@@ -746,6 +812,11 @@ const libraryItems = computed(() => {
   ))
   return applyClipFilter(filtered, { query: managerQuery.value, kind: 'all' })
 })
+const managerClipRows = computed<ManagerClipRowView[]>(() => {
+  const highlighter = managerSearchHighlighter.value
+  void locale.value
+  return libraryItems.value.map((clip) => buildClipRowView(clip, highlighter, true))
+})
 const managerSelectedCount = computed(() => countManagerSelection(managerSelection.value))
 const managerTotalCount = computed(() => nativeRuntime ? nativeHistoryTotalCount.value : libraryItems.value.length)
 const managerBulkSelectionState = computed(() => {
@@ -796,6 +867,7 @@ const modalOverlayOpen = computed(() => (
   || collectionDeleteTarget.value !== null
   || permanentSnippetDeleteTarget.value !== null
   || snippetDraft.value !== null
+  || managerBulkDeleteConfirmOpen.value
 ))
 const filters = computed<Array<{ id: ClipKindFilter; label: string }>>(() => [
   { id: 'all', label: t('all') },
@@ -825,6 +897,7 @@ const quickPanelState = computed(() => ({
   windowModeTransitioning: windowModeTransitioning.value,
   windowActionInFlight: windowActionInFlight.value,
   query: query.value,
+  searchLoading: currentView.value === 'quick' && nativeHistorySearching.value,
   quickSourceFilter: quickSourceFilter.value,
   permanentSearch: Boolean(quickSearchIntent.value.permanent),
   sourceSuggestions: sourceSuggestions.value,
@@ -842,6 +915,7 @@ const quickPanelState = computed(() => ({
   historyState: historyState.value,
   selectionAnnouncement: selectionAnnouncement.value,
   visibleItems: visibleItems.value,
+  visibleRows: quickClipRows.value,
   nativeHistoryTotalCount: nativeHistoryTotalCount.value,
   selectedId: selectedId.value,
   nativeHistoryNextCursor: nativeHistoryNextCursor.value,
@@ -854,13 +928,6 @@ const quickPanelState = computed(() => ({
 const quickPanelHelpers: QuickPanelHelpers = {
   t,
   kindIcon,
-  highlightSegments,
-  quickClipText,
-  isOcrOnlyMatch: (clip) => isOcrOnlyMatch(clip),
-  isPhoneticOnlyMatch: (clip) => isPhoneticOnlyMatch(clip),
-  ocrStatusLabel,
-  hasMissingFiles,
-  fileAvailabilityLabel,
   clipResultId,
   directPasteAriaShortcuts,
   directPasteLabel,
@@ -868,8 +935,15 @@ const quickPanelHelpers: QuickPanelHelpers = {
 
 const libraryManagerState = computed(() => ({
   inert: modalOverlayOpen.value,
+  modalHost: appStage.value,
   section: librarySection.value,
   nativeRuntime,
+  allHistoryCount: nativeRuntime
+    ? (nativeAllHistoryCount.value
+      ?? (storageStats.value && storageStats.value.recordCount > 0
+        ? storageStats.value.recordCount
+        : nativeHistoryTotalCount.value))
+    : items.value.length,
   nativeHistoryTotalCount: nativeHistoryTotalCount.value,
   itemsCount: items.value.length,
   pinnedCount: pinnedCount.value,
@@ -884,10 +958,12 @@ const libraryManagerState = computed(() => ({
   windowActionInFlight: windowActionInFlight.value,
   windowMaximized: windowMaximized.value,
   managerQuery: managerQuery.value,
+  searchLoading: currentView.value === 'library' && librarySection.value !== 'settings' && nativeHistorySearching.value,
   managerKinds: managerKinds.value,
   locale: locale.value,
   historyState: historyState.value,
   libraryItems: libraryItems.value,
+  libraryRows: managerClipRows.value,
   snippetLoading: snippetLoading.value,
   ordinaryHistoryCount: ordinaryHistoryCount.value,
   ordinaryClearLabel: ordinaryClearLabel.value,
@@ -908,13 +984,6 @@ const libraryManagerState = computed(() => ({
 const libraryManagerHelpers: LibraryManagerHelpers = {
   t,
   kindIcon,
-  managerClipText,
-  managerHighlightSegments,
-  isOcrOnlyMatch: (clip) => isOcrOnlyMatch(clip, true),
-  isPhoneticOnlyMatch: (clip) => isPhoneticOnlyMatch(clip, true),
-  ocrStatusLabel,
-  hasMissingFiles,
-  fileAvailabilityLabel,
   managerClipSelected,
 }
 
@@ -1011,9 +1080,15 @@ function nativePersistenceTarget(visible: ClipboardItem[]): ClipboardItem[] {
   return target
 }
 
-function handleCapacityPruned(ids: string[]) {
+function handleCapacityPruned(ids: string[], updateAllHistoryCount = true) {
   const prunedIds = new Set(ids)
-  for (const id of prunedIds) pendingNativeUpserts.delete(id)
+  for (const id of prunedIds) {
+    pendingNativeUpserts.delete(id)
+    evictClipThumbnailById(id)
+  }
+  if (nativeRuntime && updateAllHistoryCount && prunedIds.size > 0 && nativeAllHistoryCount.value !== null) {
+    nativeAllHistoryCount.value = Math.max(0, nativeAllHistoryCount.value - prunedIds.size)
+  }
   if (prunedIds.size > 0 && countManagerSelection(managerSelection.value) > 0) {
     clearManagerSelection()
     managerBulkToolbarKey.value += 1
@@ -1142,7 +1217,7 @@ async function runSerializedManagerOperation<T>(
   }
   managerOperationBusy.value = true
   historyOperationLane.invalidate()
-  invalidateNativeHistoryQuery()
+  const operationGeneration = invalidateNativeHistoryQuery()
   let refreshedPage: HistoryPage | null = null
   let refreshedQueryKey = ''
   try {
@@ -1151,13 +1226,13 @@ async function runSerializedManagerOperation<T>(
       refresh: async () => {
         const descriptor = currentNativeQueryDescriptor()
         if (!descriptor) return null
-        refreshedQueryKey = historyQueryKey(descriptor.query)
+        refreshedQueryKey = descriptorQueryKey(descriptor)
         refreshedPage = descriptor.impossible
           ? { items: [], totalCount: 0 }
-          : await queryHistoryWithRetry(descriptor.query)
+          : await queryHistoryWithRetry(descriptor.query, operationGeneration)
         if (!refreshedPage) return null
         const latest = currentNativeQueryDescriptor()
-        if (!latest || historyQueryKey(latest.query) !== refreshedQueryKey) return null
+        if (!latest || descriptorQueryKey(latest) !== refreshedQueryKey) return null
         return { items: refreshedPage.items, policy: options.policy ?? currentHistoryPolicy() }
       },
       commit: (snapshot) => {
@@ -1167,6 +1242,9 @@ async function runSerializedManagerOperation<T>(
         suppressedNativeHistoryItems = nextItems
         items.value = nextItems
         commitNativeHistoryPageState(refreshedPage, refreshedQueryKey)
+        if (refreshedQueryKey === UNFILTERED_NATIVE_QUERY_KEY) {
+          nativeAllHistoryCount.value = refreshedPage.totalCount
+        }
         historyState.value = 'ready'
         const focusedStillVisible = libraryItems.value.some((clip) => clip.id === managerSelectedId.value)
         if (!focusedStillVisible) {
@@ -1189,11 +1267,25 @@ async function runSerializedManagerOperation<T>(
   }
 }
 
-watch(items, (value, previous) => {
+function mergeKnownSourceApps(clips: readonly ClipboardItem[]) {
+  const additions: string[] = []
+  for (const clip of clips) {
+    const trimmed = clip.sourceApp.trim()
+    if (!trimmed) continue
+    const key = trimmed.normalize('NFKC').toLocaleLowerCase()
+    if (knownSourceAppKeys.has(key)) continue
+    knownSourceAppKeys.add(key)
+    additions.push(trimmed)
+  }
+  if (additions.length === 0) return
   knownSourceApps.value = suggestSourceApps([
     ...knownSourceApps.value,
-    ...value.map((clip) => clip.sourceApp),
+    ...additions,
   ], '', 200)
+}
+
+watch(items, (value, previous) => {
+  mergeKnownSourceApps(value)
   if (clipContextMenu.value && !value.some((clip) => clip.id === clipContextMenu.value?.clipId)) {
     closeClipContextMenu()
   }
@@ -1207,7 +1299,7 @@ watch(items, (value, previous) => {
   } else {
     writeStoredValue(ITEMS_STORAGE_KEY, value)
   }
-}, { deep: true })
+})
 
 watch(retentionDays, () => {
   if (!suppressRetentionPolicySync) {
@@ -1343,7 +1435,7 @@ watch(libraryItems, (value) => {
   }
 })
 
-watch(managerQuery, () => {
+function resetManagerSearchScrollAndSelection() {
   closeClipContextMenu()
   managerSelectedId.value = libraryItems.value[0]?.id ?? ''
   nextTick(() => {
@@ -1351,10 +1443,30 @@ watch(managerQuery, () => {
     if (list) list.scrollTop = 0
     if (libraryContent.value) libraryContent.value.scrollTop = 0
   })
+}
+
+function resetQuickSearchScrollAndSelection() {
+  if (quickSearchIntent.value.sourceFragment !== undefined) sourceSuggestionIndex.value = 0
+  closeClipContextMenu()
+  savedQuickListScrollTop = 0
+  selectedId.value = visibleItems.value[0]?.id ?? ''
+  previewId.value = null
+  nextTick(() => {
+    const list = document.querySelector<HTMLElement>('.clip-list')
+    if (list) list.scrollTop = 0
+  })
+}
+
+watch(managerQuery, () => {
+  if (managerSearchComposing.value) return
+  committedManagerHighlightText.value = managerQuery.value
+  resetManagerSearchScrollAndSelection()
   if (nativeRuntime
     && currentView.value === 'library'
-    && librarySection.value !== 'settings'
-    && !managerSearchComposing.value) scheduleNativeHistorySearchRefresh()
+    && librarySection.value !== 'settings') {
+    if (!managerQuery.value) queueNativeHistoryRefresh()
+    else scheduleNativeHistorySearchRefresh()
+  }
 })
 
 watch([managerKinds, managerCollectionFilter], () => {
@@ -1384,24 +1496,17 @@ watch(currentView, (view) => {
   managerBatchError.value = ''
 })
 
-watch([query, activeFilter, quickSourceFilter], () => {
-  if (quickSearchIntent.value.sourceFragment !== undefined) sourceSuggestionIndex.value = 0
-  closeClipContextMenu()
-  selectedId.value = visibleItems.value[0]?.id ?? ''
-  previewId.value = null
-  nextTick(() => {
-    const list = document.querySelector<HTMLElement>('.clip-list')
-    if (list) list.scrollTop = 0
-  })
-})
-
 watch(query, () => {
-  if (nativeRuntime && currentView.value === 'quick' && !quickSearchComposing.value) {
-    scheduleNativeHistorySearchRefresh()
+  if (quickSearchComposing.value) return
+  resetQuickSearchScrollAndSelection()
+  if (nativeRuntime && currentView.value === 'quick') {
+    if (!query.value) queueNativeHistoryRefresh()
+    else scheduleNativeHistorySearchRefresh()
   }
 })
 
 watch([activeFilter, quickSourceFilter], () => {
+  resetQuickSearchScrollAndSelection()
   if (nativeRuntime && currentView.value === 'quick') queueNativeHistoryRefresh()
 })
 
@@ -1458,6 +1563,9 @@ async function applyNativeHistoryPage(
   suppressedNativeHistoryItems = nextItems
   items.value = nextItems
   commitNativeHistoryPageState(page, queryKey)
+  if (queryKey === UNFILTERED_NATIVE_QUERY_KEY) {
+    nativeAllHistoryCount.value = page.totalCount
+  }
   historyState.value = 'ready'
   if (currentView.value === 'quick') {
     if (!append || !items.value.some((clip) => clip.id === selectedId.value)) {
@@ -1539,6 +1647,7 @@ async function releaseStorageOperationLease(lease: HistoryExclusiveLease): Promi
 }
 
 async function reloadHistoryAfterRestore(): Promise<boolean> {
+  clearClipThumbnailCache()
   const query = normalizeHistoryQuery({
     text: '',
     kinds: [],
@@ -1548,7 +1657,7 @@ async function reloadHistoryAfterRestore(): Promise<boolean> {
   })
   const generation = invalidateNativeHistoryQuery()
   nativeHistoryNextCursor.value = undefined
-  const page = await queryHistoryWithRetry(query)
+  const page = await queryHistoryWithRetry(query, generation)
   if (!page || appUnmounted || !isCurrentNativeHistoryGeneration(generation)) return false
   const resolvedUpsertIds = [...pendingNativeUpserts.keys()]
   return applyNativeHistoryPage(
@@ -1646,10 +1755,11 @@ function deleteClip(id: string, focusSurface?: ClipFocusSurface) {
   const clip = items.value.find((item) => item.id === id)
   if (clip?.permanent === true) {
     if (managerOperationBusy.value || permanentSnippetDeleteTarget.value) return
+    const surface: ClipFocusSurface = focusSurface ?? (currentView.value === 'quick' ? 'quick' : 'manager')
     permanentSnippetDeleteRestoreFocus = document.activeElement instanceof HTMLElement
       ? document.activeElement
       : null
-    permanentSnippetDeleteTarget.value = { id: clip.id, title: clip.title }
+    permanentSnippetDeleteTarget.value = { id: clip.id, title: clip.title, surface }
     permanentSnippetDeleteError.value = ''
     nextTick(() => {
       document.querySelector<HTMLButtonElement>('[data-testid="manager-cancel-delete-permanent"]')?.focus()
@@ -1685,7 +1795,12 @@ function deleteClipImmediately(id: string, focusSurface?: ClipFocusSurface) {
     clearManagerSelection()
     managerBulkToolbarKey.value += 1
   }
-  if (nativeRuntime) nativeHistoryTotalCount.value = Math.max(0, nativeHistoryTotalCount.value - 1)
+  if (nativeRuntime) {
+    nativeHistoryTotalCount.value = Math.max(0, nativeHistoryTotalCount.value - 1)
+    if (nativeAllHistoryCount.value !== null) {
+      nativeAllHistoryCount.value = Math.max(0, nativeAllHistoryCount.value - 1)
+    }
+  }
   lastRemoved.value = result.undo
   if (previewId.value === id) previewId.value = null
   if (undoTimer) clearTimeout(undoTimer)
@@ -1758,6 +1873,8 @@ function openClipContextMenu(
 ) {
   if (modalOverlayOpen.value || onboardingStep.value >= 0) return
   if (!items.value.some((clip) => clip.id === clipId)) return
+  quickPanel.value?.clearHoverPreview()
+  void showHoverPreview(null)
   if (surface === 'manager') managerSelectedId.value = clipId
   else selectedId.value = clipId
   clipContextMenu.value = {
@@ -1860,6 +1977,74 @@ function runContextPreview() {
   openPreview(clip.id)
 }
 
+async function runClipSystemAction(
+  clip: ClipboardItem,
+  actionId: 'open-link' | 'open-file' | 'reveal-file' | 'save-image',
+  actionSurface: ClipContextSurface,
+) {
+  const generation = ++systemActionGeneration
+  const sessionGeneration = quickSessionGeneration
+  const actionView = currentView.value
+  const isCurrentAction = () => !appUnmounted
+    && generation === systemActionGeneration
+    && sessionGeneration === quickSessionGeneration
+    && actionView === currentView.value
+    && items.value.some((item) => item.id === clip.id)
+  const actionClip = await resolveClipPayload(clip)
+  if (!actionClip || !isCurrentAction()) {
+    if (!actionClip && isCurrentAction()) showToast(t('historyUnavailable'), true)
+    return
+  }
+  const validationSurface = actionSurface === 'preview' ? 'quick' : actionSurface
+  const resolvedAction = getClipActions(actionClip, validationSurface)
+    .find((candidate) => candidate.id === actionId)
+  let succeeded = false
+  let succeededFileActions = 0
+  let attemptedFileActions = 0
+  if (!resolvedAction || resolvedAction.disabled) {
+    succeeded = false
+  } else if (actionId === 'open-link') {
+    succeeded = await openExternalLink(actionClip.content)
+  } else if (actionId === 'open-file' || actionId === 'reveal-file') {
+    const availableFiles = actionClip.files?.filter((file) => file.exists) ?? []
+    attemptedFileActions = availableFiles.length
+    for (const file of availableFiles) {
+      const completed = actionId === 'open-file'
+        ? await openFilePath(file.path)
+        : await revealFilePath(file.path)
+      if (completed) succeededFileActions += 1
+      if (!isCurrentAction()) return
+    }
+    succeeded = attemptedFileActions > 0 && succeededFileActions === attemptedFileActions
+  } else if (actionId === 'save-image' && actionClip.imageUrl) {
+    const result = await saveClipboardImage(actionClip.imageUrl)
+    if (!isCurrentAction()) return
+    if (result === 'cancelled') return
+    succeeded = result === 'saved'
+  }
+
+  if (!isCurrentAction()) return
+  if (succeededFileActions > 0 && succeededFileActions < attemptedFileActions) {
+    showToast(t('systemActionPartiallyCompleted', {
+      succeeded: succeededFileActions,
+      total: attemptedFileActions,
+    }), true)
+  } else if (!succeeded) {
+    showToast(t('systemActionFailed'), true)
+  } else if (actionId === 'reveal-file') {
+    showToast(t('revealedInExplorer'))
+  } else if (actionId === 'save-image') {
+    showToast(t('imageSaved'))
+  } else {
+    showToast(t('openedWithSystem'))
+  }
+}
+
+function runPreviewSystemAction(actionId: 'open-link' | 'reveal-file' | 'save-image') {
+  const clip = previewClip.value
+  if (clip) void runClipSystemAction(clip, actionId, 'preview')
+}
+
 async function runContextAction(action: ClipAction) {
   const clip = contextMenuClip.value
   if (!clip || action.disabled) return
@@ -1892,67 +2077,18 @@ async function runContextAction(action: ClipAction) {
     if (addExcludedSourceApp(clip.sourceApp)) showToast(t('sourceAppExcluded', { app: clip.sourceApp }))
     return
   }
-
-  const generation = ++systemActionGeneration
-  const sessionGeneration = quickSessionGeneration
-  const actionView = currentView.value
-  const isCurrentAction = () => !appUnmounted
-    && generation === systemActionGeneration
-    && sessionGeneration === quickSessionGeneration
-    && actionView === currentView.value
-    && items.value.some((item) => item.id === clip.id)
-  const actionClip = await resolveClipPayload(clip)
-  if (!actionClip || !isCurrentAction()) {
-    if (!actionClip && isCurrentAction()) showToast(t('historyUnavailable'), true)
-    return
-  }
-  const resolvedAction = getClipActions(actionClip, actionSurface)
-    .find((candidate) => candidate.id === action.id)
-  let succeeded = false
-  let succeededFileActions = 0
-  let attemptedFileActions = 0
-  if (!resolvedAction || resolvedAction.disabled) {
-    succeeded = false
-  } else if (action.id === 'open-link') {
-    succeeded = await openExternalLink(actionClip.content)
-  } else if (action.id === 'open-file' || action.id === 'reveal-file') {
-    const availableFiles = actionClip.files?.filter((file) => file.exists) ?? []
-    attemptedFileActions = availableFiles.length
-    for (const file of availableFiles) {
-      const completed = action.id === 'open-file'
-        ? await openFilePath(file.path)
-        : await revealFilePath(file.path)
-      if (completed) succeededFileActions += 1
-      if (!isCurrentAction()) return
-    }
-    succeeded = attemptedFileActions > 0 && succeededFileActions === attemptedFileActions
-  } else if (action.id === 'save-image' && actionClip.imageUrl) {
-    const result = await saveClipboardImage(actionClip.imageUrl)
-    if (!isCurrentAction()) return
-    if (result === 'cancelled') return
-    succeeded = result === 'saved'
-  }
-
-  if (!isCurrentAction()) return
-  if (succeededFileActions > 0 && succeededFileActions < attemptedFileActions) {
-    showToast(t('systemActionPartiallyCompleted', {
-      succeeded: succeededFileActions,
-      total: attemptedFileActions,
-    }), true)
-  } else if (!succeeded) {
-    showToast(t('systemActionFailed'), true)
-  } else if (action.id === 'reveal-file') {
-    showToast(t('revealedInExplorer'))
-  } else if (action.id === 'save-image') {
-    showToast(t('imageSaved'))
-  } else {
-    showToast(t('openedWithSystem'))
+  if (action.id === 'open-link'
+    || action.id === 'open-file'
+    || action.id === 'reveal-file'
+    || action.id === 'save-image') {
+    await runClipSystemAction(clip, action.id, actionSurface)
   }
 }
 
 function openSensitiveApps(trigger?: HTMLButtonElement) {
   if (trigger) sensitiveAppsTrigger.value = trigger
   cancelShortcutRecording()
+  sensitiveAppComposing.value = false
   sensitiveAppsOpen.value = true
   nextTick(() => sensitiveAppInput.value?.focus())
 }
@@ -1960,6 +2096,7 @@ function openSensitiveApps(trigger?: HTMLButtonElement) {
 function closeSensitiveApps() {
   sensitiveAppsOpen.value = false
   sensitiveAppDraft.value = ''
+  sensitiveAppComposing.value = false
   restoreFocus(sensitiveAppsTrigger.value)
 }
 
@@ -2012,9 +2149,14 @@ async function commitRetentionPeriod(value: FiniteRetentionPeriod): Promise<bool
   )
   if (result.status === 'failed') return false
 
+  const activeDescriptor = currentNativeQueryDescriptor()
+  const alreadyRefreshedAllCount = result.status === 'committed'
+    && activeDescriptor !== null
+    && descriptorQueryKey(activeDescriptor) === UNFILTERED_NATIVE_QUERY_KEY
   applyRetentionPeriod(value)
-  handleCapacityPruned(result.value.prunedIds)
+  handleCapacityPruned(result.value.prunedIds, !alreadyRefreshedAllCount)
   items.value = pruneExpiredClips(items.value, value)
+  void refreshStorageState()
   return true
 }
 
@@ -2033,9 +2175,35 @@ async function requestRetentionChange(event: Event) {
   const numericValue = Number(value)
   if (numericValue === historyRetentionDays.value) return
 
+  const isShortening = historyRetentionDays.value === null || numericValue < historyRetentionDays.value
   const nextItems = pruneExpiredClips(items.value, value)
-  const removedCount = items.value.length - nextItems.length
-  if (removedCount === 0) {
+  const loadedRemovedCount = items.value.length - nextItems.length
+  let requireConfirmation = loadedRemovedCount > 0
+  let confirmedRemovedCount: number | null = loadedRemovedCount
+
+  if (nativeRuntime) {
+    const stats = storageStats.value
+    const ordinaryCount = stats
+      ? Math.max(0, stats.recordCount - Math.max(stats.pinnedCount, stats.permanentCount))
+      : null
+    const cutoff = Date.now() - numericValue * 86_400_000
+    const oldestTimestamp = stats?.oldestCopiedAt ? new Date(stats.oldestCopiedAt).getTime() : Number.NaN
+    const mayHaveExpiredInDatabase = isShortening
+      && (stats === null
+        || (ordinaryCount !== null
+          && ordinaryCount > 0
+          && (!Number.isFinite(oldestTimestamp) || oldestTimestamp < cutoff)))
+    const databaseHasUnloadedRecords = stats === null || stats.recordCount > items.value.length
+
+    requireConfirmation = loadedRemovedCount > 0 || mayHaveExpiredInDatabase
+    if (requireConfirmation) {
+      confirmedRemovedCount = loadedRemovedCount > 0 && !databaseHasUnloadedRecords
+        ? loadedRemovedCount
+        : null
+    }
+  }
+
+  if (!requireConfirmation) {
     retentionChangeInFlight.value = true
     const committed = await commitRetentionPeriod(value)
     retentionChangeInFlight.value = false
@@ -2050,7 +2218,7 @@ async function requestRetentionChange(event: Event) {
   }
 
   retentionChangeError.value = ''
-  pendingRetentionChange.value = { value, removedCount }
+  pendingRetentionChange.value = { value, removedCount: confirmedRemovedCount }
   nextTick(() => document.querySelector<HTMLElement>('[data-testid="cancel-retention-change"]')?.focus())
 }
 
@@ -2116,6 +2284,14 @@ async function confirmClearHistory() {
       return
     }
     removedCount = result.value
+    const activeDescriptor = currentNativeQueryDescriptor()
+    if (nativeAllHistoryCount.value !== null
+      && (result.status !== 'committed'
+        || !activeDescriptor
+        || descriptorQueryKey(activeDescriptor) !== UNFILTERED_NATIVE_QUERY_KEY)) {
+      nativeAllHistoryCount.value = Math.max(0, nativeAllHistoryCount.value - removedCount)
+    }
+    clearClipThumbnailCache()
     clearManagerSelection()
     managerBulkToolbarKey.value += 1
     void refreshStorageState()
@@ -2123,6 +2299,7 @@ async function confirmClearHistory() {
     const result = clearUnpinnedHistory(items.value)
     items.value = result.items
     removedCount = result.removedCount
+    clearClipThumbnailCache()
   }
   clearHistoryOpen.value = false
   lastRemoved.value = null
@@ -2137,7 +2314,10 @@ async function confirmClearHistory() {
 function undoDelete() {
   const restoredId = lastRemoved.value?.clip.id ?? null
   items.value = restoreClip(items.value, lastRemoved.value)
-  if (nativeRuntime && restoredId) nativeHistoryTotalCount.value += 1
+  if (nativeRuntime && restoredId) {
+    nativeHistoryTotalCount.value += 1
+    if (nativeAllHistoryCount.value !== null) nativeAllHistoryCount.value += 1
+  }
   if (restoredId) selectedId.value = restoredId
   lastRemoved.value = null
   if (undoTimer) clearTimeout(undoTimer)
@@ -2190,6 +2370,13 @@ function clearQuickSourceFilter() {
   nextTick(() => searchInput.value?.focus())
 }
 
+function clearQuickSourceFragment() {
+  if (quickSearchIntent.value.sourceFragment === undefined) return
+  query.value = quickSearchIntent.value.text
+  sourceSuggestionIndex.value = 0
+  nextTick(() => searchInput.value?.focus())
+}
+
 function selectSourceSuggestion(sourceApp: string) {
   if (!sourceSuggestions.value.includes(sourceApp)) return
   const remainingText = quickSearchIntent.value.text
@@ -2213,26 +2400,41 @@ function startSearchComposition(surface: ClipFocusSurface) {
 
 function finishSearchComposition(surface: ClipFocusSurface) {
   isComposing.value = false
-  if (surface === 'quick') quickSearchComposing.value = false
-  else managerSearchComposing.value = false
+  if (surface === 'quick') {
+    quickSearchComposing.value = false
+    committedQuickHighlightText.value = quickSearchIntent.value.text
+    resetQuickSearchScrollAndSelection()
+  } else {
+    managerSearchComposing.value = false
+    committedManagerHighlightText.value = managerQuery.value
+    resetManagerSearchScrollAndSelection()
+  }
   if (nativeRuntime
     && (surface === 'quick' && currentView.value === 'quick'
       || surface === 'manager' && currentView.value === 'library' && librarySection.value !== 'settings')) {
-    scheduleNativeHistorySearchRefresh()
+    queueNativeHistoryRefresh()
   }
 }
 
 function cancelSearchComposition(surface: ClipFocusSurface) {
   isComposing.value = false
-  if (surface === 'quick') quickSearchComposing.value = false
-  else managerSearchComposing.value = false
+  if (surface === 'quick') {
+    quickSearchComposing.value = false
+    committedQuickHighlightText.value = quickSearchIntent.value.text
+  } else {
+    managerSearchComposing.value = false
+    committedManagerHighlightText.value = managerQuery.value
+  }
 }
 
 function resetQuickSession(focusSearch = true) {
   quickSessionGeneration += 1
+  pendingSearchPasteGeneration += 1
+  savedQuickListScrollTop = 0
   closeClipContextMenu()
   quickPanel.value?.dismissSearchHelp()
   query.value = ''
+  committedQuickHighlightText.value = ''
   quickSourceFilter.value = ''
   sourceSuggestionIndex.value = 0
   activeFilter.value = 'all'
@@ -2247,9 +2449,11 @@ function resetQuickSession(focusSearch = true) {
   shortcutRecordingToastActive = false
   sensitiveAppsOpen.value = false
   sensitiveAppDraft.value = ''
+  sensitiveAppComposing.value = false
   clearHistoryOpen.value = false
   pendingRetentionChange.value = null
   collectionEditor.value = null
+  collectionNameComposing.value = false
   collectionDeleteTarget.value = null
   permanentSnippetDeleteTarget.value = null
   permanentSnippetDeleteError.value = ''
@@ -2259,6 +2463,7 @@ function resetQuickSession(focusSearch = true) {
   snippetSessionGeneration += 1
   snippetDraft.value = null
   snippetError.value = ''
+  managerBulkDeleteConfirmOpen.value = false
   clearManagerSelection()
   shortcutRecording.value = false
   isComposing.value = false
@@ -2296,6 +2501,8 @@ async function toggleQuickPanelPinned() {
 
 async function openPreview(id: string) {
   const fromSearch = document.activeElement === searchInput.value
+  const list = document.querySelector<HTMLElement>('.clip-list')
+  if (list) savedQuickListScrollTop = list.scrollTop
   showHoverPreview(null)
   selectedId.value = id
   const clip = items.value.find((candidate) => candidate.id === id)
@@ -2331,7 +2538,7 @@ async function showHoverPreview(id: string | null) {
   }
 
   const clip = items.value.find((candidate) => candidate.id === id)
-  if (!clip || !['text', 'image'].includes(clip.kind)) {
+  if (!clip || !['text', 'code', 'link', 'file', 'image'].includes(clip.kind)) {
     hoverPreviewClip.value = null
     return
   }
@@ -2346,12 +2553,26 @@ async function showHoverPreview(id: string | null) {
   hoverPreviewClip.value = payload
 }
 
+function restoreQuickListScroll() {
+  if (previewId.value || currentView.value !== 'quick') return
+  const list = document.querySelector<HTMLElement>('.clip-list')
+  if (list) list.scrollTop = savedQuickListScrollTop
+  const row = selectedId.value
+    ? document.querySelector<HTMLElement>(`[data-clip-id="${selectedId.value}"]`)
+    : null
+  row?.scrollIntoView({ block: 'nearest' })
+}
+
 function closePreview() {
   previewLoadGeneration += 1
   restoreResultFocusAfterPreview = !previewOpenedFromSearch
   previewId.value = null
-  if (previewOpenedFromSearch) restoreFocus(searchInput.value)
+  const openedFromSearch = previewOpenedFromSearch
   previewOpenedFromSearch = false
+  nextTick(() => {
+    restoreQuickListScroll()
+    if (openedFromSearch) searchInput.value?.focus({ preventScroll: true })
+  })
 }
 
 function focusCurrentView() {
@@ -2365,10 +2586,13 @@ function focusCurrentQuickContent() {
   nextTick(() => {
     if (previewId.value) {
       previewPasteButton.value?.focusPrimary()
-    } else if (restoreResultFocusAfterPreview) {
+      return
+    }
+    restoreQuickListScroll()
+    if (restoreResultFocusAfterPreview) {
       restoreResultFocusAfterPreview = false
       const row = document.querySelector<HTMLElement>(`[data-clip-id="${selectedId.value}"] .clip-primary`)
-      ;(row ?? searchInput.value)?.focus()
+      ;(row ?? searchInput.value)?.focus({ preventScroll: true })
     }
   })
 }
@@ -2437,6 +2661,43 @@ async function pasteClip(clip: ClipboardItem, mode: PasteMode = defaultPasteMode
 function pastePreviewClip(mode?: PasteMode) {
   const clip = previewClip.value
   if (clip) void pasteClip(clip, mode)
+}
+
+async function pasteAfterSettlingSearch(pickClip: () => ClipboardItem | null) {
+  if (pasteInFlight.value) return
+  if (!nativeRuntime || !hasPendingNativeHistorySearch()) {
+    const clip = pickClip()
+    if (clip) await pasteClip(clip)
+    return
+  }
+
+  const requestGeneration = ++pendingSearchPasteGeneration
+  const sessionGeneration = quickSessionGeneration
+  const enteredQuery = query.value
+  const enteredFilter = activeFilter.value
+  const enteredSource = quickSourceFilter.value
+  const settled = await settlePendingNativeHistorySearch()
+  if (!settled
+    || appUnmounted
+    || pasteInFlight.value
+    || modalOverlayOpen.value
+    || previewId.value !== null
+    || clipContextMenu.value !== null
+    || isComposing.value
+    || quickSearchComposing.value
+    || requestGeneration !== pendingSearchPasteGeneration
+    || sessionGeneration !== quickSessionGeneration
+    || currentView.value !== 'quick'
+    || query.value !== enteredQuery
+    || activeFilter.value !== enteredFilter
+    || quickSourceFilter.value !== enteredSource) return
+
+  const clip = pickClip()
+  if (!clip) {
+    showToast(t('noResults'))
+    return
+  }
+  await pasteClip(clip)
 }
 
 function promoteQuickClip(id: string) {
@@ -2515,11 +2776,16 @@ async function pasteRecognizedText(text: string) {
 }
 
 async function copyRecognizedText(text: string, sourceApp: string) {
-  if (!text) return
+  if (pasteInFlight.value || !text) return
   const sessionGeneration = quickSessionGeneration
-  const copied = await copyText(text)
-  if (sessionGeneration !== quickSessionGeneration) return
-  showToast(copied ? t('copiedFrom', { source: sourceApp }) : t('clipboardUnavailable'), !copied)
+  pasteInFlight.value = true
+  try {
+    const copied = await copyText(text)
+    if (sessionGeneration !== quickSessionGeneration) return
+    showToast(copied ? t('copiedFrom', { source: sourceApp }) : t('clipboardUnavailable'), !copied)
+  } finally {
+    pasteInFlight.value = false
+  }
 }
 
 async function openQrLink(value: string) {
@@ -2596,7 +2862,17 @@ function selectIndexWithKeyboard(index: number, moveFocus = false) {
 }
 
 function selectWithKeyboard(delta: number, moveFocus = false) {
-  selectIndexWithKeyboard(moveSelection(selectedIndex.value, delta, visibleItems.value.length), moveFocus)
+  const lastIndex = visibleItems.value.length - 1
+  const currentIndex = selectedIndex.value
+  const nextIndex = moveSelection(currentIndex, delta, visibleItems.value.length)
+  selectIndexWithKeyboard(nextIndex, moveFocus)
+  if (delta > 0
+    && nativeRuntime
+    && nativeHistoryNextCursor.value
+    && !nativeHistoryPageLoading.value
+    && (lastIndex < 0 || currentIndex >= lastIndex || nextIndex >= lastIndex)) {
+    loadMoreNativeHistory()
+  }
 }
 
 function directPasteNumber(index: number): string {
@@ -2661,9 +2937,9 @@ function toggleManagerClipSelection(clip: ClipboardItem, contiguous = false) {
   }
 }
 
-function toggleManagerClipFromControl(clip: ClipboardItem) {
+function toggleManagerClipFromControl(clip: ClipboardItem, contiguous = false) {
   managerSelectedId.value = clip.id
-  toggleManagerClipSelection(clip)
+  toggleManagerClipSelection(clip, contiguous)
 }
 
 function selectAllManagerMatches() {
@@ -2741,8 +3017,17 @@ async function applyManagerBatch(action: BatchAction) {
     return
   }
   clearManagerSelection()
+  managerBulkDeleteConfirmOpen.value = false
   managerBulkToolbarKey.value += 1
   if (action.type === 'delete') {
+    const activeDescriptor = currentNativeQueryDescriptor()
+    if (nativeAllHistoryCount.value !== null
+      && (result.status !== 'committed'
+        || !activeDescriptor
+        || descriptorQueryKey(activeDescriptor) !== UNFILTERED_NATIVE_QUERY_KEY)) {
+      nativeAllHistoryCount.value = Math.max(0, nativeAllHistoryCount.value - result.value.deletedCount)
+    }
+    clearClipThumbnailCache()
     lastRemoved.value = null
     if (undoTimer) clearTimeout(undoTimer)
     undoTimer = undefined
@@ -2752,6 +3037,7 @@ async function applyManagerBatch(action: BatchAction) {
 
 function beginCreateCollection() {
   if (managerOperationBusy.value) return
+  collectionNameComposing.value = false
   collectionEditor.value = { mode: 'create', name: '' }
   collectionError.value = ''
   nextTick(() => document.querySelector<HTMLInputElement>('[data-testid="manager-collection-name"]')?.focus())
@@ -2759,6 +3045,7 @@ function beginCreateCollection() {
 
 function beginRenameCollection(collection: Collection) {
   if (managerOperationBusy.value) return
+  collectionNameComposing.value = false
   collectionEditor.value = { mode: 'rename', id: collection.id, name: collection.name }
   collectionError.value = ''
   nextTick(() => document.querySelector<HTMLInputElement>('[data-testid="manager-collection-name"]')?.focus())
@@ -2766,6 +3053,7 @@ function beginRenameCollection(collection: Collection) {
 
 function closeCollectionEditor() {
   if (managerOperationBusy.value) return
+  collectionNameComposing.value = false
   collectionEditor.value = null
   collectionError.value = ''
 }
@@ -2780,7 +3068,7 @@ function updateCollectionEditorName(event: Event) {
 
 async function saveCollectionEditor() {
   const editor = collectionEditor.value
-  if (!editor || managerOperationBusy.value) return
+  if (!editor || managerOperationBusy.value || collectionNameComposing.value) return
   let name: string
   try {
     name = normalizeCollectionName(editor.name, collections.value, editor.id)
@@ -2800,6 +3088,7 @@ async function saveCollectionEditor() {
   collections.value = editor.mode === 'create'
     ? [...collections.value, saved].sort((left, right) => left.sortOrder - right.sortOrder)
     : collections.value.map((collection) => collection.id === saved.id ? saved : collection)
+  collectionNameComposing.value = false
   collectionEditor.value = null
 }
 
@@ -2840,37 +3129,71 @@ async function confirmDeleteCollection() {
   collectionDeleteTarget.value = null
   collectionDeleteRestoreFocus = null
   clearManagerSelection()
+  managerBulkDeleteConfirmOpen.value = false
   managerBulkToolbarKey.value += 1
   focusCurrentManagerRow()
 }
 
+function focusCurrentQuickRow() {
+  nextTick(() => {
+    const row = selectedId.value
+      ? document.querySelector<HTMLElement>(`[data-clip-id="${selectedId.value}"] .clip-primary`)
+      : null
+    ;(row ?? searchInput.value)?.focus()
+  })
+}
+
 function closeDeletePermanentSnippet() {
   if (managerOperationBusy.value) return
+  const targetSurface = permanentSnippetDeleteTarget.value?.surface
+    ?? (currentView.value === 'quick' ? 'quick' : 'manager')
   permanentSnippetDeleteTarget.value = null
   permanentSnippetDeleteError.value = ''
   const restoreTarget = permanentSnippetDeleteRestoreFocus
   permanentSnippetDeleteRestoreFocus = null
   nextTick(() => {
     if (restoreTarget?.isConnected) restoreTarget.focus()
+    else if (targetSurface === 'quick') focusCurrentQuickRow()
+    else focusCurrentManagerRow()
   })
 }
 
 async function confirmDeletePermanentSnippet() {
   const target = permanentSnippetDeleteTarget.value
   if (!target || managerOperationBusy.value) return
+  const quickRemovedIndex = visibleItems.value.findIndex((clip) => clip.id === target.id)
+  const nextQuickFocusId = quickRemovedIndex < 0
+    ? null
+    : visibleItems.value[quickRemovedIndex + 1]?.id
+      ?? visibleItems.value[quickRemovedIndex - 1]?.id
+      ?? null
+  const managerRemovedIndex = libraryItems.value.findIndex((clip) => clip.id === target.id)
+  const nextManagerFocusId = managerRemovedIndex < 0
+    ? null
+    : libraryItems.value[managerRemovedIndex + 1]?.id
+      ?? libraryItems.value[managerRemovedIndex - 1]?.id
+      ?? null
+
   if (!nativeRuntime) {
     permanentSnippetDeleteTarget.value = null
     permanentSnippetDeleteRestoreFocus = null
-    deleteClipImmediately(target.id, 'manager')
+    deleteClipImmediately(target.id, target.surface)
     lastRemoved.value = null
     if (undoTimer) clearTimeout(undoTimer)
     undoTimer = undefined
+    if (target.surface === 'quick') {
+      selectedId.value = nextQuickFocusId ?? ''
+      focusCurrentQuickRow()
+    } else {
+      managerSelectedId.value = nextManagerFocusId ?? ''
+      focusCurrentManagerRow()
+    }
     return
   }
 
   const oldVisualIndex = Math.max(
     0,
-    libraryItems.value.findIndex((clip) => clip.id === target.id),
+    target.surface === 'quick' ? quickRemovedIndex : managerRemovedIndex,
   )
   permanentSnippetDeleteError.value = ''
   const result = await runSerializedManagerOperation(
@@ -2889,12 +3212,29 @@ async function confirmDeletePermanentSnippet() {
   }
   permanentSnippetDeleteTarget.value = null
   permanentSnippetDeleteRestoreFocus = null
+  evictClipThumbnailById(target.id)
+  const activeDescriptor = currentNativeQueryDescriptor()
+  if (nativeAllHistoryCount.value !== null
+    && (result.status !== 'committed'
+      || !activeDescriptor
+      || descriptorQueryKey(activeDescriptor) !== UNFILTERED_NATIVE_QUERY_KEY)) {
+    nativeAllHistoryCount.value = Math.max(0, nativeAllHistoryCount.value - 1)
+  }
+  if (previewId.value === target.id) previewId.value = null
   lastRemoved.value = null
   if (undoTimer) clearTimeout(undoTimer)
   undoTimer = undefined
   clearManagerSelection()
+  managerBulkDeleteConfirmOpen.value = false
   managerBulkToolbarKey.value += 1
-  focusCurrentManagerRow()
+  if (target.surface === 'quick') {
+    selectedId.value = nextQuickFocusId && visibleItems.value.some((clip) => clip.id === nextQuickFocusId)
+      ? nextQuickFocusId
+      : visibleItems.value[0]?.id ?? ''
+    focusCurrentQuickRow()
+  } else {
+    focusCurrentManagerRow()
+  }
 }
 
 function openNewSnippet() {
@@ -2961,6 +3301,14 @@ async function saveSnippet(draft: SnippetDraft) {
   }
   snippetSessionGeneration += 1
   snippetDraft.value = null
+  if (draft.id === undefined && nativeAllHistoryCount.value !== null) {
+    const activeDescriptor = currentNativeQueryDescriptor()
+    if (result.status !== 'committed'
+      || !activeDescriptor
+      || descriptorQueryKey(activeDescriptor) !== UNFILTERED_NATIVE_QUERY_KEY) {
+      nativeAllHistoryCount.value += 1
+    }
+  }
   managerSelectedId.value = libraryItems.value.some((clip) => clip.id === result.value.id)
     ? result.value.id
     : managerSelectedId.value
@@ -2968,18 +3316,26 @@ async function saveSnippet(draft: SnippetDraft) {
 }
 
 function handleManagerSearchArrowDown(event: KeyboardEvent) {
-  if (event.isComposing || isComposing.value) return
+  if (event.isComposing || event.keyCode === 229 || isComposing.value) return
   event.preventDefault()
   focusManagerIndex(0)
 }
 
 function handleManagerRowKeydown(event: KeyboardEvent, index: number, clipId: string) {
   if (event.target !== event.currentTarget) return
-  if (event.isComposing || isComposing.value) return
+  if (event.isComposing || event.keyCode === 229 || isComposing.value) return
   const clip = libraryItems.value.find((item) => item.id === clipId)
   if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
     event.preventDefault()
-    focusManagerIndex(index + (event.key === 'ArrowDown' ? 1 : -1))
+    const delta = event.key === 'ArrowDown' ? 1 : -1
+    focusManagerIndex(index + delta)
+    if (delta > 0
+      && nativeRuntime
+      && nativeHistoryNextCursor.value
+      && !nativeHistoryPageLoading.value
+      && index + delta >= libraryItems.value.length - 1) {
+      loadMoreNativeHistory()
+    }
   } else if (event.key === 'Home' || event.key === 'End') {
     event.preventDefault()
     focusManagerIndex(event.key === 'Home' ? 0 : libraryItems.value.length - 1)
@@ -3098,6 +3454,7 @@ function addExcludedSourceApp(value: string): boolean {
 }
 
 function addSensitiveApp() {
+  if (sensitiveAppComposing.value) return
   if (!addExcludedSourceApp(sensitiveAppDraft.value)) return
   sensitiveAppDraft.value = ''
   nextTick(() => sensitiveAppInput.value?.focus())
@@ -3164,8 +3521,9 @@ const { handleKeydown } = useGlobalKeyboard(() => ({
   collectionDeleteOpen: collectionDeleteTarget.value !== null,
   permanentSnippetDeleteOpen: permanentSnippetDeleteTarget.value !== null,
   snippetEditorOpen: snippetDraft.value !== null,
+  managerBulkDeleteOpen: managerBulkDeleteConfirmOpen.value,
   shortcutRecording: shortcutRecording.value,
-  isComposing: isComposing.value,
+  isComposing: isComposing.value || sensitiveAppComposing.value || collectionNameComposing.value,
   onboardingStep: onboardingStep.value,
   clipContextMenuOpen: clipContextMenu.value !== null,
   previewId: previewId.value,
@@ -3176,13 +3534,17 @@ const { handleKeydown } = useGlobalKeyboard(() => ({
   managerQuery: managerQuery.value,
   query: query.value,
   quickSourceFilter: quickSourceFilter.value,
+  sourceFragmentActive: quickSearchIntent.value.sourceFragment !== undefined,
   activeFilter: activeFilter.value,
   captureAvailability: captureAvailability.value,
   searchInput: searchInput.value,
+  managerSearchInput: managerSearchInput.value,
   sourceSuggestions: sourceSuggestions.value,
   sourceSuggestionIndex: sourceSuggestionIndex.value,
   visibleItems: visibleItems.value,
   selectedClip: selectedClip.value,
+  hasPendingSearch: hasPendingNativeHistorySearch(),
+  canUndoDelete: lastRemoved.value !== null && !modalOverlayOpen.value,
 }), {
   closeRetentionChange,
   closeClearHistory,
@@ -3190,6 +3552,7 @@ const { handleKeydown } = useGlobalKeyboard(() => ({
   closeDeleteCollection,
   closeDeletePermanentSnippet,
   closeSnippetEditor,
+  closeManagerBulkDelete: () => libraryManager.value?.closeBulkDeleteConfirmation(),
   cancelShortcutRecording,
   applyRecordedShortcut,
   finishOnboarding,
@@ -3201,12 +3564,17 @@ const { handleKeydown } = useGlobalKeyboard(() => ({
   clearManagerSelection,
   clearManagerSearch,
   returnToQuickPanel,
+  clearQuickSourceFragment,
   clearSearchAndFocus,
   performWindowClose: () => { void performWindowAction('close') },
+  undoDelete,
   toggleCapturePaused: () => { capturePaused.value = !capturePaused.value },
   openLibrary: () => { void openLibrary() },
   selectLibraryAll: () => selectLibrarySection('all'),
-  focusManagerSearch: () => nextTick(() => managerSearchInput.value?.focus()),
+  focusManagerSearch: () => nextTick(() => {
+    managerSearchInput.value?.focus()
+    managerSearchInput.value?.select()
+  }),
   selectAllManagerMatches,
   preservesNativeManagerSelectionKeys,
   moveSourceSuggestion: (direction) => {
@@ -3215,7 +3583,12 @@ const { handleKeydown } = useGlobalKeyboard(() => ({
   },
   selectSourceSuggestion,
   clearQuickSourceFilter,
-  pasteClip: (clip) => { void pasteClip(clip) },
+  pasteSelectedClip: () => {
+    void pasteAfterSettlingSearch(() => selectedClip.value ?? visibleItems.value[0] ?? null)
+  },
+  pasteDirectClip: (index) => {
+    void pasteAfterSettlingSearch(() => visibleItems.value[index] ?? null)
+  },
   copyClip: (clip) => { void copyClip(clip) },
   copyPreviewClip,
   deleteClip: (id) => deleteClip(id, 'quick'),
@@ -3311,9 +3684,35 @@ async function connectClipboardBridge() {
   }
 }
 
+async function registerInitialGlobalShortcut() {
+  shortcutApplyInFlight.value = true
+  try {
+    if (!await setGlobalShortcut(globalShortcut.value)) {
+      if (appUnmounted) return
+      const fallbackApplied = globalShortcut.value !== DEFAULT_GLOBAL_SHORTCUT
+        && await setGlobalShortcut(DEFAULT_GLOBAL_SHORTCUT)
+      if (appUnmounted) return
+      if (fallbackApplied) {
+        globalShortcut.value = DEFAULT_GLOBAL_SHORTCUT
+        globalShortcutAvailable.value = true
+      } else {
+        globalShortcutAvailable.value = false
+      }
+      showToast(t('shortcutUnavailable'), true)
+    } else if (!appUnmounted) {
+      globalShortcutAvailable.value = true
+    }
+  } finally {
+    shortcutApplyInFlight.value = false
+  }
+}
+
 async function connectDesktopBridges() {
   if (nativeRuntime) {
-    const portable = await loadPortableSettings()
+    const [portable, nativeLaunchAtStartup] = await Promise.all([
+      loadPortableSettings(),
+      getLaunchAtStartup(),
+    ])
     if (appUnmounted) return
     const retryPortableSave = hasPendingPortableSettings()
     if (portable && !retryPortableSave) {
@@ -3324,7 +3723,6 @@ async function connectDesktopBridges() {
       focusCurrentView()
       if (!onboardingCompleted.value) focusOnboardingStep()
     }
-    const nativeLaunchAtStartup = await getLaunchAtStartup()
     if (nativeLaunchAtStartup !== null) launchAtStartup.value = nativeLaunchAtStartup
     // 先应用排除列表，再允许原生端接收新剪贴板历史。
     const exclusionsApplied = await setCaptureExclusions(excludedApps.value)
@@ -3355,32 +3753,22 @@ async function connectDesktopBridges() {
     if (startupStorage && policyFromDatabase) await adoptRestoredHistoryPolicy(startupStorage)
     nativeSettingsReady.value = true
     if (portable === null || retryPortableSave || policyFromDatabase) persistUserSettings(currentUserSettings())
-    await refreshManagerCollections()
-    shortcutApplyInFlight.value = true
-    try {
-      if (!await setGlobalShortcut(globalShortcut.value)) {
-        const fallbackApplied = globalShortcut.value !== DEFAULT_GLOBAL_SHORTCUT
-          && await setGlobalShortcut(DEFAULT_GLOBAL_SHORTCUT)
-        if (fallbackApplied) {
-          globalShortcut.value = DEFAULT_GLOBAL_SHORTCUT
-          globalShortcutAvailable.value = true
-        } else {
-          globalShortcutAvailable.value = false
-        }
-        showToast(t('shortcutUnavailable'), true)
-      } else {
-        globalShortcutAvailable.value = true
-      }
-    } finally {
-      shortcutApplyInFlight.value = false
-    }
-    const policySynced = (!useDatabasePolicy || startupStorage !== null) && await applyNativeHistoryMutation({
-      upserts: [],
-      deleteIds: [],
-      policy: currentHistoryPolicy(),
-    })
-    await refreshStorageState()
-    const loadedHistory = policySynced ? await runNativeHistoryQuery(false) : false
+    // 集合列表与全局快捷键不阻塞首屏历史查询，立即并发启动。
+    void refreshManagerCollections()
+    void registerInitialGlobalShortcut()
+    const policyResult = (!useDatabasePolicy || startupStorage !== null)
+      ? await applyNativeHistoryMutation({
+          upserts: [],
+          deleteIds: [],
+          policy: currentHistoryPolicy(),
+        })
+      : null
+    if (appUnmounted) return
+    const canReuseStartupStorage = startupStorage !== null
+      && policyResult !== null
+      && policyResult.prunedIds.length === 0
+    void refreshStorageState(canReuseStartupStorage ? startupStorage : undefined)
+    const loadedHistory = policyResult ? await runNativeHistoryQuery(false) : false
     if (appUnmounted) return
     if (!loadedHistory) {
       // 未知的数据库状态必须保持只读，避免本次运行中的新捕获覆盖既有历史。
@@ -3486,12 +3874,14 @@ onBeforeUnmount(() => {
   if (toastTimer) clearTimeout(toastTimer)
   if (undoTimer) clearTimeout(undoTimer)
   if (relativeTimeTimer) clearInterval(relativeTimeTimer)
+  invalidateNativeHistoryQuery()
   cancelNativeHistorySearchRefresh()
 })
 </script>
 
 <template>
   <div
+    ref="appStage"
     class="app-stage"
     :class="{ 'is-window-maximized': currentView === 'library' && windowMaximized }"
     :data-theme="theme"
@@ -3521,6 +3911,7 @@ onBeforeUnmount(() => {
         @set-filter="setFilter"
         @filter-keydown="handleFilterKeydown"
         @dismiss-practice="dismissOnboardingPractice"
+        @restore-list-scroll="restoreQuickListScroll"
         @focus-content="focusCurrentQuickContent"
         @retry-history="retryHistoryLoad"
         @select-clip="selectedId = $event"
@@ -3545,6 +3936,7 @@ onBeforeUnmount(() => {
             :t="t"
             @close="closePreview"
             @copy="copyPreviewClip"
+            @system-action="runPreviewSystemAction"
             @copy-recognized-text="copyRecognizedText"
             @paste-recognized-text="pasteRecognizedText"
             @open-qr-link="openQrLink"
@@ -3554,6 +3946,7 @@ onBeforeUnmount(() => {
       </QuickPanel>
 
       <LibraryManager
+        ref="libraryManager"
         v-else
         key="library"
         :state="libraryManagerState"
@@ -3566,6 +3959,9 @@ onBeforeUnmount(() => {
         @update-collection-name="updateCollectionEditorName"
         @save-collection="saveCollectionEditor"
         @close-collection-editor="closeCollectionEditor"
+        @collection-composition-start="collectionNameComposing = true"
+        @collection-composition-end="collectionNameComposing = false"
+        @collection-composition-blur="collectionNameComposing = false"
         @return-quick="returnToQuickPanel"
         @toggle-theme="toggleTheme"
         @window-action="performWindowAction"
@@ -3580,6 +3976,7 @@ onBeforeUnmount(() => {
         @clear-history="requestClearHistory"
         @select-all="selectAllManagerMatches"
         @clear-selection="clearManagerSelection"
+        @bulk-delete-confirm-open-change="managerBulkDeleteConfirmOpen = $event"
         @apply-batch="applyManagerBatch"
         @retry-history="retryHistoryLoad"
         @focus-manager-clip="managerSelectedId = $event"
@@ -3743,7 +4140,7 @@ onBeforeUnmount(() => {
             <p v-if="excludedApps.length === 0" class="sensitive-empty">{{ t('noSensitiveApps') }}</p>
           </div>
           <form class="sensitive-app-form" @submit.prevent="addSensitiveApp">
-            <input ref="sensitiveAppInput" data-testid="sensitive-app-input" v-model="sensitiveAppDraft" type="text" autocomplete="off" :aria-label="t('sensitiveAppName')" :placeholder="t('sensitiveAppPlaceholder')" />
+            <input ref="sensitiveAppInput" data-testid="sensitive-app-input" v-model="sensitiveAppDraft" type="text" autocomplete="off" :aria-label="t('sensitiveAppName')" :placeholder="t('sensitiveAppPlaceholder')" @compositionstart="sensitiveAppComposing = true" @compositionend="sensitiveAppComposing = false" @compositioncancel="sensitiveAppComposing = false" @blur="sensitiveAppComposing = false" />
             <button data-testid="add-sensitive-app" class="primary-button" type="submit" :disabled="!canAddSensitiveApp" @click.prevent="addSensitiveApp">{{ t('add') }}</button>
           </form>
           <div v-if="excludedAppSuggestions.length" class="sensitive-app-suggestions" role="group" :aria-label="t('sourceAppSuggestions')">
@@ -3782,7 +4179,9 @@ onBeforeUnmount(() => {
         title-id="retention-change-title"
         description-id="retention-change-description"
         :title="t('retentionChangeTitle')"
-        :description="t('retentionChangeDescription', { count: pendingRetentionChange.removedCount, period: retentionPeriodLabel(pendingRetentionChange.value) })"
+        :description="pendingRetentionChange.removedCount === null
+          ? t('retentionChangeNativeDescription', { period: retentionPeriodLabel(pendingRetentionChange.value) })
+          : t('retentionChangeDescription', { count: pendingRetentionChange.removedCount, period: retentionPeriodLabel(pendingRetentionChange.value) })"
         :cancel-label="t('cancel')"
         :confirm-label="t('confirmRetentionChange')"
         cancel-test-id="cancel-retention-change"
@@ -3838,7 +4237,20 @@ onBeforeUnmount(() => {
     </Transition>
 
     <Transition name="toast">
-      <aside v-if="toastMessage" class="feedback-toast" :class="{ 'with-undo': lastRemoved && !modalOverlayOpen }" :role="toastUrgent ? 'alert' : 'status'" :aria-live="toastUrgent ? 'assertive' : 'polite'" aria-atomic="true">{{ toastMessage }}</aside>
+      <aside
+        v-if="toastMessage"
+        class="feedback-toast"
+        :class="{
+          'with-undo': lastRemoved && !modalOverlayOpen,
+          'is-urgent': toastUrgent,
+          'with-update-notice': updateNoticeVisible && updateStatus?.updateAvailable && !modalOverlayOpen,
+        }"
+        :role="toastUrgent ? 'alert' : 'status'"
+        :aria-live="toastUrgent ? 'assertive' : 'polite'"
+        aria-atomic="true"
+      >
+        {{ toastMessage }}
+      </aside>
     </Transition>
 
     <Transition name="modal">

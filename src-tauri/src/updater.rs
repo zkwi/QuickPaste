@@ -21,6 +21,8 @@ const MAX_INSTALLER_BYTES: u64 = 128 * 1024 * 1024;
 const RELEASES_API: &str = "https://api.github.com/repos/zkwi/QuickPaste/releases?per_page=10";
 const TRUSTED_DOWNLOAD_PREFIX: &str = "https://github.com/zkwi/QuickPaste/releases/download/";
 const USER_AGENT: &str = concat!("QuickPaste/", env!("CARGO_PKG_VERSION"));
+const UPDATE_HTTP_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const STALE_UPDATE_DIR_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 static UPDATE_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
@@ -275,10 +277,36 @@ fn build_client(timeout: Duration) -> Result<Client, String> {
     Client::builder()
         .https_only(true)
         .connect_timeout(Duration::from_secs(10))
+        .read_timeout(UPDATE_HTTP_READ_TIMEOUT)
         .timeout(timeout)
         .redirect(trusted_redirect_policy())
         .build()
         .map_err(|error| format!("无法初始化更新连接：{error}"))
+}
+
+fn github_api_status_error(status: StatusCode, rate_limit_remaining: Option<&str>) -> String {
+    match status {
+        StatusCode::NOT_FOUND => "尚未找到可用的 QuickPaste Release。".to_string(),
+        StatusCode::TOO_MANY_REQUESTS => {
+            "GitHub 更新服务请求过于频繁，已被临时限流，请稍后再试。".to_string()
+        }
+        StatusCode::FORBIDDEN if rate_limit_remaining == Some("0") => {
+            "GitHub API 速率限制已用尽，请稍后再试。".to_string()
+        }
+        StatusCode::FORBIDDEN => {
+            "GitHub 更新服务暂时拒绝访问（可能触发速率限制），请稍后再试。".to_string()
+        }
+        _ => format!("GitHub 更新服务返回 HTTP {}。", status.as_u16()),
+    }
+}
+
+fn download_status_error(status: StatusCode) -> String {
+    match status {
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::FORBIDDEN => {
+            "下载安装包触发了 GitHub 限流或访问受限，请稍后再试。".to_string()
+        }
+        _ => format!("下载安装包失败，HTTP {}。", status.as_u16()),
+    }
 }
 
 async fn fetch_releases() -> Result<Vec<GitHubRelease>, String> {
@@ -290,14 +318,13 @@ async fn fetch_releases() -> Result<Vec<GitHubRelease>, String> {
         .await
         .map_err(|error| friendly_network_error("连接 GitHub 更新服务失败", &error))?;
 
-    if response.status() == StatusCode::NOT_FOUND {
-        return Err("尚未找到可用的 QuickPaste Release。".to_string());
-    }
-    if !response.status().is_success() {
-        return Err(format!(
-            "GitHub 更新服务返回 HTTP {}。",
-            response.status().as_u16()
-        ));
+    let status = response.status();
+    if !status.is_success() {
+        let rate_limit_remaining = response
+            .headers()
+            .get("x-ratelimit-remaining")
+            .and_then(|value| value.to_str().ok());
+        return Err(github_api_status_error(status, rate_limit_remaining));
     }
     response
         .json::<Vec<GitHubRelease>>()
@@ -364,6 +391,43 @@ pub async fn check_for_update(runtime: State<'_, UpdateRuntime>) -> Result<Updat
     })
 }
 
+fn update_temp_root() -> PathBuf {
+    std::env::temp_dir().join("QuickPaste").join("updates")
+}
+
+fn cleanup_stale_update_directories_in(root: &Path, max_age: Duration, now: SystemTime) -> usize {
+    let Ok(entries) = fs::read_dir(root) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        let is_stale = now.duration_since(modified).is_ok_and(|age| age >= max_age);
+        if is_stale && fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+pub(crate) fn cleanup_stale_update_directories() {
+    let root = update_temp_root();
+    let removed =
+        cleanup_stale_update_directories_in(&root, STALE_UPDATE_DIR_MAX_AGE, SystemTime::now());
+    if removed > 0 {
+        log::info!("已清理 {removed} 个过期更新临时目录");
+    }
+}
+
 fn update_temp_path(asset_name: &str) -> Result<(String, PathBuf, PathBuf), String> {
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -371,10 +435,7 @@ fn update_temp_path(asset_name: &str) -> Result<(String, PathBuf, PathBuf), Stri
         .as_nanos();
     let sequence = UPDATE_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let token = format!("{:x}-{timestamp:x}-{sequence:x}", std::process::id());
-    let directory = std::env::temp_dir()
-        .join("QuickPaste")
-        .join("updates")
-        .join(&token);
+    let directory = update_temp_root().join(&token);
     fs::create_dir_all(&directory).map_err(|error| format!("无法创建更新临时目录：{error}"))?;
     Ok((
         token,
@@ -413,10 +474,7 @@ async fn download_asset(
         .await
         .map_err(|error| friendly_network_error("下载安装包失败", &error))?;
     if !response.status().is_success() {
-        return Err(format!(
-            "下载安装包失败，HTTP {}。",
-            response.status().as_u16()
-        ));
+        return Err(download_status_error(response.status()));
     }
     if response
         .content_length()
@@ -602,6 +660,11 @@ pub async fn download_update(
     })
 }
 
+enum InstallBlockingError {
+    Verification(String),
+    Launch(String),
+}
+
 #[tauri::command]
 pub async fn install_downloaded_update(
     app: AppHandle,
@@ -609,23 +672,36 @@ pub async fn install_downloaded_update(
     token: String,
 ) -> Result<InstallUpdateResult, String> {
     let _operation = runtime.begin_operation()?;
-    let token = token.trim();
+    let token = token.trim().to_owned();
     if token.is_empty() {
         return Err("已下载的更新不存在或已失效，请重新下载。".to_string());
     }
-    let prepared = runtime.prepared_for(token)?;
-    if let Err(error) =
-        verify_downloaded_installer(&prepared.installer_path, prepared.size, &prepared.sha256)
-    {
-        if let Ok(invalid) = runtime.clear_prepared(token) {
-            cleanup_prepared_update(&invalid);
+    let prepared = runtime.prepared_for(&token)?;
+    let installer_path = prepared.installer_path.clone();
+    let expected_size = prepared.size;
+    let expected_sha256 = prepared.sha256;
+    let install_result = tauri::async_runtime::spawn_blocking(move || {
+        verify_downloaded_installer(&installer_path, expected_size, &expected_sha256)
+            .map_err(InstallBlockingError::Verification)?;
+        // 校验后立即启动，尽量缩短本地文件被替换的竞态窗口。
+        launch_installer(&installer_path).map_err(InstallBlockingError::Launch)
+    })
+    .await
+    .map_err(|_| "更新安装后台任务异常结束。".to_string())?;
+
+    if let Err(error) = install_result {
+        match error {
+            InstallBlockingError::Verification(message) => {
+                if let Ok(invalid) = runtime.clear_prepared(&token) {
+                    cleanup_prepared_update(&invalid);
+                }
+                return Err(message);
+            }
+            InstallBlockingError::Launch(message) => return Err(message),
         }
-        return Err(error);
     }
 
-    // 校验后立即启动，尽量缩短本地文件被替换的竞态窗口。
-    launch_installer(&prepared.installer_path)?;
-    let _ = runtime.clear_prepared(token);
+    let _ = runtime.clear_prepared(&token);
     crate::request_app_quit(&app);
 
     Ok(InstallUpdateResult {
@@ -800,5 +876,74 @@ mod tests {
         assert!(runtime.clear_prepared("wrong-token").is_err());
         assert!(runtime.clear_prepared("opaque-token").is_ok());
         assert!(runtime.prepared_for("opaque-token").is_err());
+    }
+
+    #[test]
+    fn github_api_and_download_errors_report_friendly_rate_limit_messages() {
+        assert!(github_api_status_error(StatusCode::TOO_MANY_REQUESTS, None).contains("限流"));
+        assert!(github_api_status_error(StatusCode::FORBIDDEN, Some("0")).contains("速率限制"));
+        assert!(github_api_status_error(StatusCode::FORBIDDEN, None).contains("速率限制"));
+        assert!(github_api_status_error(StatusCode::NOT_FOUND, None).contains("Release"));
+        assert!(github_api_status_error(StatusCode::INTERNAL_SERVER_ERROR, None).contains("500"));
+        assert!(download_status_error(StatusCode::TOO_MANY_REQUESTS).contains("限流"));
+        assert!(download_status_error(StatusCode::FORBIDDEN).contains("限流"));
+    }
+
+    #[test]
+    fn stale_update_directory_cleanup_removes_only_expired_subdirectories() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "quickpaste-updater-cleanup-{}-{nonce}",
+            std::process::id()
+        ));
+        let stale_dir = root.join("old-run");
+        let keep_file = root.join("marker.txt");
+        fs::create_dir_all(&stale_dir).expect("create stale update dir");
+        fs::write(stale_dir.join("setup.exe.part"), b"partial").expect("write stale partial");
+        fs::write(&keep_file, b"keep").expect("write marker file");
+
+        // 模拟 2 小时后的清理时刻：stale_dir 超过 1 小时被清理，普通文件不被误删。
+        let future = SystemTime::now() + Duration::from_secs(2 * 60 * 60);
+        let removed = cleanup_stale_update_directories_in(&root, STALE_UPDATE_DIR_MAX_AGE, future);
+        assert_eq!(removed, 1);
+        assert!(!stale_dir.exists());
+        assert!(keep_file.exists());
+
+        // 未过期的目录保持不动。
+        let fresh_dir = root.join("fresh-run");
+        fs::create_dir_all(&fresh_dir).expect("create fresh update dir");
+        let removed_fresh =
+            cleanup_stale_update_directories_in(&root, STALE_UPDATE_DIR_MAX_AGE, SystemTime::now());
+        assert_eq!(removed_fresh, 0);
+        assert!(fresh_dir.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn updater_client_sets_read_timeout_and_install_offloads_to_spawn_blocking() {
+        let source = include_str!("updater.rs");
+        let client_fn = source
+            .split_once("fn build_client(")
+            .expect("build_client source")
+            .1
+            .split_once("fn github_api_status_error(")
+            .expect("build_client end")
+            .0;
+        assert!(client_fn.contains(".read_timeout(UPDATE_HTTP_READ_TIMEOUT)"));
+
+        let install_fn = source
+            .split_once("pub async fn install_downloaded_update(")
+            .expect("install_downloaded_update source")
+            .1
+            .split_once("#[cfg(test)]")
+            .expect("install_downloaded_update end")
+            .0;
+        assert!(install_fn.contains("spawn_blocking("));
+        assert!(install_fn.contains("verify_downloaded_installer("));
+        assert!(install_fn.contains("launch_installer("));
     }
 }

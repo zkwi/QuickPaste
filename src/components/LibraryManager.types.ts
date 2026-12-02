@@ -1,10 +1,20 @@
 import type { Component } from 'vue'
 import type { ClipboardItem, ClipKind } from '../domain/clipboard'
 import type { BatchAction, Collection, ManagerSelectionState } from '../domain/collections'
+import type { HighlightSegment } from '../domain/searchHighlight'
 import type { Locale, MessageKey } from '../i18n'
 
 export type LibrarySection = 'all' | 'pinned' | 'images' | 'settings'
 export type ManagerCollectionFilter = 'any' | 'unfiled' | `collection:${string}`
+
+export interface ManagerClipRowView {
+  clip: ClipboardItem
+  contentSegments: HighlightSegment[]
+  sourceSegments: HighlightSegment[]
+  badgeKind: 'ocr' | 'phonetic' | 'ocrStatus' | null
+  badgeText: string
+  missingFilesLabel: string | null
+}
 
 export interface CollectionEditorViewState {
   mode: 'create' | 'rename'
@@ -14,8 +24,10 @@ export interface CollectionEditorViewState {
 
 export interface LibraryManagerState {
   inert: boolean
+  modalHost?: HTMLElement | null
   section: LibrarySection
   nativeRuntime: boolean
+  allHistoryCount: number
   nativeHistoryTotalCount: number
   itemsCount: number
   pinnedCount: number
@@ -30,10 +42,12 @@ export interface LibraryManagerState {
   windowActionInFlight: boolean
   windowMaximized: boolean
   managerQuery: string
+  searchLoading: boolean
   managerKinds: ClipKind[]
   locale: Locale
   historyState: 'loading' | 'ready' | 'error'
   libraryItems: ClipboardItem[]
+  libraryRows: ManagerClipRowView[]
   snippetLoading: boolean
   ordinaryHistoryCount: number
   ordinaryClearLabel: string
@@ -54,13 +68,6 @@ export interface LibraryManagerState {
 export interface LibraryManagerHelpers {
   t: (key: MessageKey, replacements?: Record<string, string | number>) => string
   kindIcon: (kind: ClipKind) => Component
-  managerClipText: (clip: ClipboardItem) => string
-  managerHighlightSegments: (text: string) => Array<{ text: string; matched: boolean }>
-  isOcrOnlyMatch: (clip: ClipboardItem) => boolean
-  isPhoneticOnlyMatch: (clip: ClipboardItem) => boolean
-  ocrStatusLabel: (clip: ClipboardItem) => string
-  hasMissingFiles: (clip: ClipboardItem) => boolean
-  fileAvailabilityLabel: (clip: ClipboardItem) => string
   managerClipSelected: (clip: ClipboardItem) => boolean
 }
 

@@ -1,6 +1,7 @@
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import App from './App.vue'
 import { normalizeStoredSettings } from './domain/settings'
+import { clearClipThumbnailCache, getCachedClipThumbnail } from './platform/thumbnailCache'
 
 enableAutoUnmount(afterEach)
 
@@ -172,6 +173,7 @@ describe('native setting reliability', () => {
   beforeEach(() => {
     vi.useFakeTimers({ toFake: ['Date'] })
     vi.setSystemTime(new Date('2026-07-24T04:00:00.000Z'))
+    clearClipThumbnailCache()
     localStorage.clear()
     localStorage.setItem('mypaste-ui-settings-v1', JSON.stringify({ onboardingCompleted: true }))
     vi.clearAllMocks()
@@ -2413,7 +2415,7 @@ describe('native setting reliability', () => {
       .filter(Boolean)).toEqual([])
   })
 
-  it('does not query intermediate Chinese IME values and queries compositionend once', async () => {
+  it('does not query intermediate Chinese IME values and queries compositionend immediately', async () => {
     vi.useFakeTimers()
     historyMocks.queryNativeHistory.mockReset().mockResolvedValue({ items: [], totalCount: 0 })
     const wrapper = mount(App)
@@ -2428,16 +2430,13 @@ describe('native setting reliability', () => {
     expect(historyMocks.queryNativeHistory.mock.calls.filter(([query]) => query.text)).toEqual([])
 
     await search.trigger('compositionend')
-    await vi.advanceTimersByTimeAsync(119)
-    expect(historyMocks.queryNativeHistory.mock.calls.filter(([query]) => query.text)).toEqual([])
-    await vi.advanceTimersByTimeAsync(1)
     await flushPromises()
     expect(historyMocks.queryNativeHistory.mock.calls
       .map(([query]) => query.text)
       .filter(Boolean)).toEqual(['中文'])
   })
 
-  it('cancels an already scheduled text query when IME composition starts', async () => {
+  it('cancels an already scheduled text query when IME composition starts and queries immediately on compositionend', async () => {
     vi.useFakeTimers()
     historyMocks.queryNativeHistory.mockReset().mockResolvedValue({ items: [], totalCount: 0 })
     const wrapper = mount(App)
@@ -2454,9 +2453,6 @@ describe('native setting reliability', () => {
     expect(historyMocks.queryNativeHistory.mock.calls.filter(([query]) => query.text)).toEqual([])
 
     await search.trigger('compositionend')
-    await vi.advanceTimersByTimeAsync(119)
-    expect(historyMocks.queryNativeHistory.mock.calls.filter(([query]) => query.text)).toEqual([])
-    await vi.advanceTimersByTimeAsync(1)
     await flushPromises()
     expect(historyMocks.queryNativeHistory.mock.calls
       .map(([query]) => query.text)
@@ -3757,5 +3753,701 @@ describe('native setting reliability', () => {
     })
     expect(wrapper.find('[data-testid="snippet-editor"]').exists()).toBe(false)
     wrapper.unmount()
+  })
+
+  it('reuses shared native thumbnails across preview toggle and view switches, and clears cache on ordinary clear', async () => {
+    const thumbnail = 'data:image/png;base64,dGh1bWJuYWls'
+    legacyHistory = [pendingOcrImage('cached-thumb', 'f'.repeat(64))]
+    historyMocks.loadNativeClipThumbnail.mockResolvedValue(thumbnail)
+
+    const wrapper = mount(App, { attachTo: document.body })
+    await flushPromises()
+    expect(historyMocks.loadNativeClipThumbnail).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('[data-clip-id="cached-thumb"] .kind-icon img').attributes('src')).toBe(thumbnail)
+
+    await wrapper.get('[data-testid="preview-clip-cached-thumb"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="close-preview"]').trigger('click')
+    await flushPromises()
+    expect(historyMocks.loadNativeClipThumbnail).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('[data-clip-id="cached-thumb"] .kind-icon img').attributes('src')).toBe(thumbnail)
+
+    await wrapper.get('[data-testid="open-library"]').trigger('click')
+    await flushPromises()
+    expect(historyMocks.loadNativeClipThumbnail).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('[data-manager-clip-id="cached-thumb"] .kind-icon img').attributes('src')).toBe(thumbnail)
+
+    historyMocks.clearNativeOrdinaryHistory.mockResolvedValueOnce(1)
+    await wrapper.get('[data-testid="clear-history"]').trigger('click')
+    await wrapper.get('[data-testid="confirm-clear-history"]').trigger('click')
+    await flushPromises()
+    expect(getCachedClipThumbnail('cached-thumb', 'f'.repeat(64))).toBeUndefined()
+
+    await wrapper.get('.back-button').trigger('click')
+    await flushPromises()
+    expect(historyMocks.loadNativeClipThumbnail).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
+  it('flushes a debounced or in-flight native search before Enter or Alt+1 paste and never pastes a stale clip', async () => {
+    vi.useFakeTimers()
+    const staleClip = {
+      id: 'stale-top', kind: 'text', title: '旧列表第一条', content: 'stale top content', sourceApp: 'Notepad',
+      copiedAt: '2026-07-24T03:59:00.000Z', pinned: false, formats: ['text'], searchTerms: [],
+    }
+    const targetClip = {
+      id: 'nginx-clip', kind: 'text', title: 'nginx 配置', content: 'nginx reload command', sourceApp: 'Terminal',
+      copiedAt: '2026-07-24T03:00:00.000Z', pinned: false, formats: ['text'], searchTerms: [],
+    }
+    legacyHistory = [staleClip, targetClip]
+    clipboardMocks.pasteText.mockResolvedValue({ copied: true, pasted: true, requiresElevation: false, panelHidden: false })
+
+    const wrapper = mount(App, { attachTo: document.body })
+    await flushPromises()
+    const search = wrapper.get('[data-testid="search-input"]')
+    ;(search.element as HTMLElement).focus()
+
+    // Type query and immediately press Enter before 120ms debounce expires.
+    await search.setValue('nginx')
+    search.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+    await flushPromises()
+
+    expect(clipboardMocks.pasteText).toHaveBeenCalledTimes(1)
+    expect(clipboardMocks.pasteText).toHaveBeenCalledWith('nginx reload command')
+
+    // Type unmatched query and immediately press Alt+1 before debounce expires -> must abort instead of pasting stale item.
+    clipboardMocks.pasteText.mockClear()
+    await search.setValue('no-such-match-xyz')
+    search.element.dispatchEvent(new KeyboardEvent('keydown', { key: '1', altKey: true, bubbles: true, cancelable: true }))
+    await flushPromises()
+
+    expect(clipboardMocks.pasteText).not.toHaveBeenCalled()
+    expect(wrapper.get('.feedback-toast').text()).toContain('没有找到相关内容')
+    wrapper.unmount()
+  })
+
+  it('freezes quick list scroll, selection, and highlights while composing Chinese IME and shows loading indicator for slow searches', async () => {
+    vi.useFakeTimers()
+    legacyHistory = [
+      {
+        id: 'latin-top', kind: 'text', title: 'zhongwen config', content: 'zhongwen config', sourceApp: 'VSCode',
+        copiedAt: '2026-07-24T03:59:00.000Z', pinned: false, formats: ['text'], searchTerms: [],
+      },
+      {
+        id: 'chinese-second', kind: 'text', title: '中文记录', content: '中文记录内容', sourceApp: 'WeChat',
+        copiedAt: '2026-07-24T03:58:00.000Z', pinned: false, formats: ['text'], searchTerms: [],
+      },
+    ]
+
+    const wrapper = mount(App, { attachTo: document.body })
+    await flushPromises()
+
+    // Move selection to second row and scroll down before starting IME composition.
+    const search = wrapper.get('[data-testid="search-input"]')
+    ;(search.element as HTMLElement).focus()
+    search.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }))
+    await wrapper.vm.$nextTick()
+    const list = wrapper.get('.clip-list').element as HTMLElement
+    list.scrollTop = 180
+
+    await search.trigger('compositionstart')
+    await search.setValue('zhongwen')
+    await flushPromises()
+
+    expect(wrapper.get('[data-clip-id="chinese-second"]').classes()).toContain('is-selected')
+    expect(list.scrollTop).toBe(180)
+    expect(wrapper.findAll('mark.search-highlight')).toHaveLength(0)
+
+    let resolveSlowQuery: ((page: { items: unknown[]; totalCount: number }) => void) | undefined
+    historyMocks.queryNativeHistory.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveSlowQuery = resolve
+    }))
+
+    await search.setValue('中文')
+    await search.trigger('compositionend')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="quick-search-loading"]').exists()).toBe(false)
+
+    await vi.advanceTimersByTimeAsync(120)
+    await wrapper.vm.$nextTick()
+    expect(wrapper.find('[data-testid="quick-search-loading"]').exists()).toBe(true)
+
+    resolveSlowQuery?.({
+      items: [{
+        id: 'chinese-second', kind: 'text', title: '中文记录', content: '中文记录内容', sourceApp: 'WeChat',
+        copiedAt: '2026-07-24T03:58:00.000Z', pinned: false, formats: ['text'], searchTerms: [], payloadLoaded: false,
+      }],
+      totalCount: 1,
+    })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="quick-search-loading"]').exists()).toBe(false)
+    expect(wrapper.findAll('mark.search-highlight').map((node) => node.text())).toContain('中文')
+    wrapper.unmount()
+  })
+
+  it('always requires confirmation when shortening native retention if database has older or unloaded ordinary records', async () => {
+    legacyHistory = [{
+      id: 'recent-only', kind: 'text', title: '今天的记录', content: 'today', sourceApp: 'Notepad',
+      copiedAt: '2026-07-24T03:00:00.000Z', pinned: false, formats: ['text'], searchTerms: [],
+    }]
+    historyMocks.getNativeStorageStats.mockResolvedValue({
+      ...defaultStorageStats,
+      recordCount: 120,
+      pinnedCount: 5,
+      permanentCount: 3,
+      oldestCopiedAt: '2026-06-01T00:00:00.000Z',
+      newestCopiedAt: '2026-07-24T03:00:00.000Z',
+      retentionDays: 90,
+    })
+    localStorage.setItem('mypaste-ui-settings-v1', JSON.stringify({
+      onboardingCompleted: true,
+      historyPolicy: { maxRecords: Number.MAX_SAFE_INTEGER, maxImageBytes: 268_435_456, retentionDays: 90 },
+    }))
+
+    const wrapper = mount(App, { attachTo: document.body })
+    await flushPromises()
+    await wrapper.get('[data-testid="open-settings"]').trigger('click')
+    await flushPromises()
+
+    historyMocks.applyNativeHistoryMutation.mockClear()
+    const retention = wrapper.get('[data-testid="retention-select"]')
+    await retention.setValue('7')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="retention-change-dialog"]').exists()).toBe(true)
+    const dialogText = wrapper.get('[data-testid="retention-change-dialog"]').text()
+    expect(dialogText).toContain('所有已到期的普通记录')
+    expect(dialogText).not.toContain('0 条')
+    expect(historyMocks.applyNativeHistoryMutation).not.toHaveBeenCalled()
+
+    await wrapper.get('[data-testid="confirm-retention-change"]').trigger('click')
+    await flushPromises()
+    expect(historyMocks.applyNativeHistoryMutation).toHaveBeenCalledWith({
+      upserts: [],
+      deleteIds: [],
+      policy: expect.objectContaining({ retentionDays: 7 }),
+    })
+    wrapper.unmount()
+  })
+
+  it('parallelizes cold-start settings, shortcut, collections, and history loading while deduplicating storage stats', async () => {
+    let resolvePortable: ((value: ReturnType<typeof normalizeStoredSettings>) => void) | undefined
+    let resolveStartup: ((value: boolean) => void) | undefined
+    let resolveCollections: ((value: []) => void) | undefined
+    let resolveShortcut: ((value: boolean) => void) | undefined
+
+    settingsMocks.loadPortableSettings.mockImplementationOnce(() => new Promise((resolve) => {
+      resolvePortable = resolve
+    }))
+    settingsMocks.getLaunchAtStartup.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveStartup = resolve
+    }))
+    historyMocks.listNativeHistoryCollections.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveCollections = resolve
+    }))
+    settingsMocks.setGlobalShortcut.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveShortcut = resolve
+    }))
+    historyMocks.getNativeStorageStats.mockResolvedValue({
+      ...defaultStorageStats,
+      recordCount: 1,
+      oldestCopiedAt: '2026-07-24T03:00:00.000Z',
+      newestCopiedAt: '2026-07-24T03:00:00.000Z',
+      retentionDays: 30,
+    })
+    legacyHistory = [{
+      id: 'startup-clip', kind: 'text', title: '冷启动首屏记录', content: 'fast startup', sourceApp: 'Notepad',
+      copiedAt: '2026-07-24T03:00:00.000Z', pinned: false, formats: ['text'], searchTerms: [],
+    }]
+
+    const wrapper = mount(App)
+    await flushPromises()
+
+    // loadPortableSettings and getLaunchAtStartup start concurrently.
+    expect(settingsMocks.loadPortableSettings).toHaveBeenCalledTimes(1)
+    expect(settingsMocks.getLaunchAtStartup).toHaveBeenCalledTimes(1)
+
+    resolvePortable?.(normalizeStoredSettings({ onboardingCompleted: true }))
+    resolveStartup?.(true)
+    await flushPromises()
+
+    // First-screen history loads without waiting for slow collections or global shortcut registration.
+    expect(wrapper.find('[data-testid="history-loading"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('冷启动首屏记录')
+    // startupStorage is reused when policy sync prunes 0 items, so getNativeStorageStats is called once.
+    expect(historyMocks.getNativeStorageStats).toHaveBeenCalledTimes(1)
+
+    resolveCollections?.([])
+    resolveShortcut?.(true)
+    await flushPromises()
+    wrapper.unmount()
+  })
+
+  it('auto-loads next native history page on bottom keyboard navigation and near-bottom scroll without duplicates', async () => {
+    const validCursor = 'MTc1MjkxOTIwMDAwMApmaXJzdA=='
+    const page1 = [
+      {
+        id: 'page-1-a', kind: 'text' as const, title: '第一页 A', content: 'a', sourceApp: 'Notepad',
+        copiedAt: '2026-07-24T03:00:00.000Z', pinned: false, formats: ['text' as const], searchTerms: [],
+      },
+      {
+        id: 'page-1-b', kind: 'text' as const, title: '第一页 B', content: 'b', sourceApp: 'Notepad',
+        copiedAt: '2026-07-24T02:00:00.000Z', pinned: false, formats: ['text' as const], searchTerms: [],
+      },
+    ]
+    const page2 = [
+      {
+        id: 'page-2-c', kind: 'text' as const, title: '第二页 C', content: 'c', sourceApp: 'Notepad',
+        copiedAt: '2026-07-24T01:00:00.000Z', pinned: false, formats: ['text' as const], searchTerms: [],
+      },
+    ]
+    let resolvePage2: ((value: { items: typeof page2; totalCount: number; nextCursor?: string }) => void) | undefined
+    historyMocks.queryNativeHistory.mockReset().mockImplementation((query) => {
+      if (query.cursor === validCursor) {
+        return new Promise((resolve) => { resolvePage2 = resolve })
+      }
+      return Promise.resolve({ items: page1, totalCount: 3, nextCursor: validCursor })
+    })
+
+    const wrapper = mount(App, { attachTo: document.body })
+    await flushPromises()
+
+    const search = wrapper.get('[data-testid="search-input"]')
+    ;(search.element as HTMLElement).focus()
+    search.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }))
+    await flushPromises()
+    // Reaching bottom item triggers 1 load-more query; repeating while loading does not duplicate.
+    search.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'PageDown', bubbles: true, cancelable: true }))
+    const list = wrapper.get('.clip-list')
+    Object.defineProperties(list.element, {
+      clientHeight: { configurable: true, value: 300 },
+      scrollHeight: { configurable: true, value: 500 },
+      scrollTop: { configurable: true, writable: true, value: 180 },
+    })
+    await list.trigger('scroll')
+    await flushPromises()
+
+    const cursorCalls = historyMocks.queryNativeHistory.mock.calls.filter(([query]) => query.cursor === validCursor)
+    expect(cursorCalls).toHaveLength(1)
+
+    resolvePage2?.({ items: page2, totalCount: 3 })
+    await flushPromises()
+    expect(wrapper.find('[data-clip-id="page-2-c"]').exists()).toBe(true)
+
+    // Switch to LibraryManager, apply a filter to reset pagination cursor, and verify passive near-bottom scroll auto-loads once.
+    historyMocks.queryNativeHistory.mockClear()
+    await wrapper.get('[data-testid="open-library"]').trigger('click')
+    await wrapper.get('[data-testid="library-section-pinned"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="history-load-more"]').exists()).toBe(true)
+    const managerList = wrapper.get('.manager-list')
+    Object.defineProperties(managerList.element, {
+      clientHeight: { configurable: true, value: 250 },
+      scrollHeight: { configurable: true, value: 500 },
+      scrollTop: { configurable: true, writable: true, value: 220 },
+    })
+    await managerList.trigger('scroll')
+    await managerList.trigger('scroll')
+    await flushPromises()
+    const managerCursorCalls = historyMocks.queryNativeHistory.mock.calls.filter(([query]) => query.cursor === validCursor)
+    expect(managerCursorCalls).toHaveLength(1)
+    resolvePage2?.({ items: page2, totalCount: 3 })
+    await flushPromises()
+    wrapper.unmount()
+  })
+
+  it('supports Shift+Click range checkbox selection, syncs bulk delete modal inertness, guards collection IME, and restores quick focus after native permanent delete', async () => {
+    legacyHistory = [
+      {
+        id: 'row-1', kind: 'text', title: '永久片段一', content: 'one', sourceApp: 'QuickPaste',
+        copiedAt: '2026-07-24T04:00:00.000Z', pinned: false, permanent: true, formats: ['text'], searchTerms: [],
+      },
+      {
+        id: 'row-2', kind: 'text', title: '记录二', content: 'two', sourceApp: 'Notepad',
+        copiedAt: '2026-07-24T03:00:00.000Z', pinned: false, formats: ['text'], searchTerms: [],
+      },
+      {
+        id: 'row-3', kind: 'text', title: '记录三', content: 'three', sourceApp: 'Notepad',
+        copiedAt: '2026-07-24T02:00:00.000Z', pinned: false, formats: ['text'], searchTerms: [],
+      },
+      {
+        id: 'row-4', kind: 'text', title: '记录四', content: 'four', sourceApp: 'Notepad',
+        copiedAt: '2026-07-24T01:00:00.000Z', pinned: false, formats: ['text'], searchTerms: [],
+      },
+    ]
+
+    const wrapper = mount(App, { attachTo: document.body })
+    await flushPromises()
+
+    // Native permanent snippet delete from QuickPanel restores focus to QuickPanel row.
+    const quickRow1 = wrapper.get('[data-clip-id="row-1"] .clip-primary').element as HTMLElement
+    quickRow1.focus()
+    quickRow1.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true, cancelable: true }))
+    await wrapper.vm.$nextTick()
+    expect(wrapper.find('[data-testid="manager-permanent-delete-confirmation"]').exists()).toBe(true)
+    historyMocks.applyNativeHistoryBatch.mockImplementationOnce(async () => {
+      legacyHistory = (legacyHistory ?? []).filter((clip) => clip.id !== 'row-1')
+      return { matchedCount: 1, changedCount: 1, deletedCount: 1, prunedIds: [] }
+    })
+    await wrapper.get('[data-testid="manager-confirm-delete-permanent"]').trigger('click')
+    await flushPromises()
+    expect(document.activeElement).toBe(wrapper.get('[data-clip-id="row-2"] .clip-primary').element)
+
+    // Switch to LibraryManager (remaining rows: row-2, row-3, row-4) and verify Shift+Click range, bulk delete modal inertness, and collection IME.
+    await wrapper.get('[data-testid="open-library"]').trigger('click')
+    await flushPromises()
+
+    const row3 = wrapper.get('[data-manager-clip-id="row-3"]').element as HTMLElement
+    const shiftMouseDown = new MouseEvent('mousedown', { shiftKey: true, bubbles: true, cancelable: true })
+    row3.dispatchEvent(shiftMouseDown)
+    expect(shiftMouseDown.defaultPrevented).toBe(true)
+
+    const cb2 = wrapper.get<HTMLInputElement>('[data-testid="manager-select-row-2"]')
+    const cb4 = wrapper.get<HTMLInputElement>('[data-testid="manager-select-row-4"]')
+    await cb2.trigger('click')
+    await cb4.trigger('click', { shiftKey: true })
+    expect(wrapper.get('[data-testid="manager-selected-count"]').text()).toContain('3')
+
+    // Opening bulk delete confirmation marks library-view inert while keeping dialog outside library-view.
+    await wrapper.get('[data-testid="manager-delete"]').trigger('click')
+    await wrapper.vm.$nextTick()
+    const library = wrapper.get('[data-testid="library-view"]')
+    const confirmDialog = wrapper.get('[data-testid="manager-delete-confirmation"]')
+    expect(library.attributes()).toHaveProperty('inert')
+    expect(library.element.contains(confirmDialog.element)).toBe(false)
+
+    // Clicking backdrop closes confirmation and clears inertness.
+    await confirmDialog.trigger('click')
+    await wrapper.vm.$nextTick()
+    expect(wrapper.find('[data-testid="manager-delete-confirmation"]').exists()).toBe(false)
+    expect(library.attributes()).not.toHaveProperty('inert')
+
+    // Collection editor IME guard blocks submit/Escape during composition and resets on blur.
+    await wrapper.get('[data-testid="manager-create-collection"]').trigger('click')
+    await wrapper.vm.$nextTick()
+    const nameInput = wrapper.get('[data-testid="manager-collection-name"]')
+    await nameInput.setValue('工作')
+    await nameInput.trigger('compositionstart')
+    await wrapper.get('[data-testid="manager-collection-editor"]').trigger('submit')
+    nameInput.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    await flushPromises()
+    expect(historyMocks.createNativeHistoryCollection).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="manager-collection-editor"]').exists()).toBe(true)
+
+    await nameInput.trigger('blur')
+    nameInput.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    await wrapper.vm.$nextTick()
+    expect(wrapper.find('[data-testid="manager-collection-editor"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('keeps the sidebar all-history count fixed to the unfiltered total when filtering in native manager', async () => {
+    legacyHistory = [
+      {
+        id: 'h-1', kind: 'text', title: '普通文本一', content: 'alpha', sourceApp: 'Notepad',
+        copiedAt: '2026-07-24T04:00:00.000Z', pinned: false, formats: ['text'], searchTerms: [],
+      },
+      {
+        id: 'h-2', kind: 'text', title: '固定文本二', content: 'beta', sourceApp: 'Notepad',
+        copiedAt: '2026-07-24T03:00:00.000Z', pinned: true, formats: ['text'], searchTerms: [],
+      },
+      {
+        id: 'h-3', kind: 'image', title: '截图三', content: '', imageUrl: 'data:image/png;base64,AAAA',
+        sourceApp: 'SnippingTool', copiedAt: '2026-07-24T02:00:00.000Z', pinned: false, formats: ['image'], searchTerms: [],
+      },
+    ]
+
+    const wrapper = mount(App, { attachTo: document.body })
+    await flushPromises()
+    await wrapper.get('[data-testid="open-library"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="library-section-all"] span').text()).toBe('3')
+
+    await wrapper.get('[data-testid="library-section-images"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="manager-results-status"]').text()).toContain('1')
+    expect(wrapper.get('[data-testid="library-section-all"] span').text()).toBe('3')
+
+    await wrapper.get('[data-testid="library-section-pinned"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="library-section-all"] span').text()).toBe('3')
+
+    // Deleting 1 item while filtered decrements the all-history count accurately.
+    await wrapper.get('[data-testid="manager-delete-h-2"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="library-section-all"] span').text()).toBe('2')
+    wrapper.unmount()
+  })
+
+  it('distinguishes impossible descriptors in query keys across Escape recovery, Enter paste, all-history count, and manager kind toggles', async () => {
+    vi.useFakeTimers()
+    legacyHistory = [
+      {
+        id: 'imp-1', kind: 'text', title: 'hello world', content: 'hello world content', sourceApp: 'Chrome',
+        copiedAt: '2026-07-24T04:00:00.000Z', pinned: false, formats: ['text'], searchTerms: [],
+      },
+      {
+        id: 'imp-2', kind: 'image', title: '截图记录', content: '', imageUrl: 'data:image/png;base64,AAAA',
+        sourceApp: 'SnippingTool', copiedAt: '2026-07-24T03:00:00.000Z', pinned: false, formats: ['image'], searchTerms: [],
+      },
+    ]
+    clipboardMocks.pasteText.mockResolvedValue({ copied: true, pasted: true, requiresElevation: false, panelHidden: false })
+
+    const wrapper = mount(App, { attachTo: document.body })
+    await flushPromises()
+    const search = wrapper.get('[data-testid="search-input"]')
+    ;(search.element as HTMLElement).focus()
+
+    // Scenario 1: @Chr hello settles impossible ([]) -> Escape strips @Chr leaving hello -> must re-query and show hello clip.
+    await search.setValue('@Chr hello')
+    await vi.advanceTimersByTimeAsync(150)
+    await flushPromises()
+    expect(wrapper.find('[data-clip-id="imp-1"]').exists()).toBe(false)
+
+    search.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    await vi.advanceTimersByTimeAsync(150)
+    await flushPromises()
+    expect((search.element as HTMLInputElement).value).toBe('hello')
+    expect(wrapper.find('[data-clip-id="imp-1"]').exists()).toBe(true)
+
+    // Scenario 2: From unfiltered state, typing @zzz and pressing Enter immediately settles impossible ([]) without pasting stale first clip.
+    await search.setValue('')
+    await flushPromises()
+    expect(wrapper.find('[data-clip-id="imp-1"]').exists()).toBe(true)
+    await search.setValue('@zzz')
+    search.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+    await flushPromises()
+    expect(clipboardMocks.pasteText).not.toHaveBeenCalled()
+    expect(wrapper.get('.feedback-toast').text()).toContain('没有找到相关内容')
+
+    // Scenario 3: @foo bar -> backspace to @foo (impossible, text='') must NOT overwrite nativeAllHistoryCount to 0, and Escape restores full list.
+    await search.setValue('@foo bar')
+    await vi.advanceTimersByTimeAsync(150)
+    await flushPromises()
+    await search.setValue('@foo')
+    await vi.advanceTimersByTimeAsync(150)
+    await flushPromises()
+    expect(wrapper.find('[data-clip-id="imp-1"]').exists()).toBe(false)
+
+    search.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    await flushPromises()
+    expect(wrapper.find('[data-clip-id="imp-1"]').exists()).toBe(true)
+    expect(wrapper.find('[data-clip-id="imp-2"]').exists()).toBe(true)
+
+    // Switch to LibraryManager -> all-history count is still 2 (not 0).
+    await wrapper.get('[data-testid="open-library"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="library-section-all"] span').text()).toBe('2')
+
+    // Scenario 4: Manager "Images" section -> toggle kind "text" on (impossible []) -> toggle "text" off -> restores image list.
+    await wrapper.get('[data-testid="library-section-images"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-manager-clip-id="imp-2"]').exists()).toBe(true)
+
+    await wrapper.get('[data-testid="manager-kind-text"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-manager-clip-id="imp-2"]').exists()).toBe(false)
+
+    await wrapper.get('[data-testid="manager-kind-text"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-manager-clip-id="imp-2"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('requires retention shortening confirmation when pinned and permanent overlap or stats are null, and syncs count and stats after confirm', async () => {
+    legacyHistory = Array.from({ length: 5 }, (_, index) => ({
+      id: `recent-item-${index + 1}`, kind: 'text', title: `今天的记录 ${index + 1}`, content: `today ${index + 1}`, sourceApp: 'Notepad',
+      copiedAt: `2026-07-24T03:0${index}:00.000Z`, pinned: false, formats: ['text'], searchTerms: [],
+    }))
+    // Case A: recordCount=10, pinnedCount=5, permanentCount=5 -> pinned ∩ permanent can overlap, leaving up to 5 ordinary records.
+    historyMocks.getNativeStorageStats.mockResolvedValue({
+      ...defaultStorageStats,
+      recordCount: 10,
+      pinnedCount: 5,
+      permanentCount: 5,
+      oldestCopiedAt: '2026-06-01T00:00:00.000Z',
+      newestCopiedAt: '2026-07-24T03:04:00.000Z',
+      retentionDays: 90,
+    })
+    localStorage.setItem('mypaste-ui-settings-v1', JSON.stringify({
+      onboardingCompleted: true,
+      historyPolicy: { maxRecords: Number.MAX_SAFE_INTEGER, maxImageBytes: 268_435_456, retentionDays: 90 },
+    }))
+
+    const wrapper = mount(App, { attachTo: document.body })
+    await flushPromises()
+    await wrapper.get('[data-testid="open-settings"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="library-section-all"] span').text()).toBe('5')
+
+    historyMocks.applyNativeHistoryMutation.mockClear()
+    historyMocks.getNativeStorageStats.mockClear()
+    await wrapper.get('[data-testid="retention-select"]').setValue('7')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="retention-change-dialog"]').exists()).toBe(true)
+    expect(historyMocks.applyNativeHistoryMutation).not.toHaveBeenCalled()
+
+    // Confirming retention change in Settings deducts prunedIds from nativeAllHistoryCount and refreshes storage stats.
+    historyMocks.applyNativeHistoryMutation.mockResolvedValueOnce({ prunedIds: ['old-1', 'old-2', 'old-3'] })
+    await wrapper.get('[data-testid="confirm-retention-change"]').trigger('click')
+    await flushPromises()
+    expect(historyMocks.getNativeStorageStats).toHaveBeenCalled()
+    expect(wrapper.get('[data-testid="library-section-all"] span').text()).toBe('2')
+    wrapper.unmount()
+
+    // Case B: stats === null with 1 expired item in current page must use native non-exact copy (not "1 条").
+    legacyHistory = [
+      {
+        id: 'old-loaded', kind: 'text', title: '过期记录', content: 'old', sourceApp: 'Notepad',
+        copiedAt: '2026-07-01T03:00:00.000Z', pinned: false, formats: ['text'], searchTerms: [],
+      },
+    ]
+    historyMocks.getNativeStorageStats.mockResolvedValue(null)
+    localStorage.setItem('mypaste-ui-settings-v1', JSON.stringify({
+      onboardingCompleted: true,
+      historyPolicy: { maxRecords: Number.MAX_SAFE_INTEGER, maxImageBytes: 268_435_456, retentionDays: 90 },
+    }))
+
+    const wrapperNullStats = mount(App, { attachTo: document.body })
+    await flushPromises()
+    await wrapperNullStats.get('[data-testid="open-settings"]').trigger('click')
+    await flushPromises()
+
+    await wrapperNullStats.get('[data-testid="retention-select"]').setValue('7')
+    await flushPromises()
+    const dialogText = wrapperNullStats.get('[data-testid="retention-change-dialog"]').text()
+    expect(dialogText).toContain('所有已到期的普通记录')
+    expect(dialogText).not.toContain('1 条')
+    wrapperNullStats.unmount()
+  })
+
+  it('does not double-decrement sidebar all-history count when clearing ordinary history in unfiltered All History', async () => {
+    const kept = Array.from({ length: 3 }, (_, index) => ({
+      id: `kept-${index + 1}`, kind: 'text', title: `保留 ${index + 1}`, content: `kept ${index + 1}`, sourceApp: 'Notepad',
+      copiedAt: `2026-07-24T04:0${index}:00.000Z`, pinned: true, formats: ['text'], searchTerms: [],
+    }))
+    const ordinary = Array.from({ length: 7 }, (_, index) => ({
+      id: `ord-${index + 1}`, kind: 'text', title: `普通 ${index + 1}`, content: `ord ${index + 1}`, sourceApp: 'Notepad',
+      copiedAt: `2026-07-24T03:0${index}:00.000Z`, pinned: false, formats: ['text'], searchTerms: [],
+    }))
+    legacyHistory = [...kept, ...ordinary]
+    historyMocks.clearNativeOrdinaryHistory.mockImplementationOnce(async () => {
+      legacyHistory = kept
+      return 7
+    })
+
+    const wrapper = mount(App, { attachTo: document.body })
+    await flushPromises()
+    await wrapper.get('[data-testid="open-library"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="library-section-all"] span').text()).toBe('10')
+
+    await wrapper.get('[data-testid="clear-history"]').trigger('click')
+    await wrapper.get('[data-testid="confirm-clear-history"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="library-section-all"] span').text()).toBe('3')
+    wrapper.unmount()
+  })
+
+  it('keeps checkbox checked state synced on Shift+Click of an already-checked row and renders bulk delete error inside the modal', async () => {
+    legacyHistory = [
+      {
+        id: 'sync-1', kind: 'text', title: '记录一', content: 'one', sourceApp: 'Notepad',
+        copiedAt: '2026-07-24T04:00:00.000Z', pinned: false, formats: ['text'], searchTerms: [],
+      },
+      {
+        id: 'sync-2', kind: 'text', title: '记录二', content: 'two', sourceApp: 'Notepad',
+        copiedAt: '2026-07-24T03:00:00.000Z', pinned: false, formats: ['text'], searchTerms: [],
+      },
+      {
+        id: 'sync-3', kind: 'text', title: '记录三', content: 'three', sourceApp: 'Notepad',
+        copiedAt: '2026-07-24T02:00:00.000Z', pinned: false, formats: ['text'], searchTerms: [],
+      },
+    ]
+
+    const wrapper = mount(App, { attachTo: document.body })
+    await flushPromises()
+    await wrapper.get('[data-testid="open-library"]').trigger('click')
+    await flushPromises()
+
+    const cb1 = wrapper.get<HTMLInputElement>('[data-testid="manager-select-sync-1"]')
+    const cb3 = wrapper.get<HTMLInputElement>('[data-testid="manager-select-sync-3"]')
+    await cb1.trigger('click')
+    await cb3.trigger('click')
+    // Shift+Click already-checked row 1 selects contiguous range [1..3] and keeps row 1 checked in DOM.
+    await cb1.trigger('click', { shiftKey: true })
+    expect(wrapper.get('[data-testid="manager-selected-count"]').text()).toContain('3')
+    expect(cb1.element.checked).toBe(true)
+
+    // Bulk delete failure shows error inside the teleported confirmation dialog (not behind inert library-view).
+    historyMocks.applyNativeHistoryBatch.mockResolvedValueOnce(null)
+    await wrapper.get('[data-testid="manager-delete"]').trigger('click')
+    await wrapper.get('[data-testid="manager-confirm-delete"]').trigger('click')
+    await flushPromises()
+
+    const confirmation = wrapper.get('[data-testid="manager-delete-confirmation"]')
+    expect(wrapper.findAll('[data-testid="manager-bulk-error"]')).toHaveLength(1)
+    expect(confirmation.find('[data-testid="manager-bulk-error"]').exists()).toBe(true)
+    expect(confirmation.get('[data-testid="manager-bulk-error"]').text().length).toBeGreaterThan(0)
+    wrapper.unmount()
+  })
+
+  it('aborts delayed Enter paste when preview opens while a slow native search is still settling', async () => {
+    vi.useFakeTimers()
+    legacyHistory = [
+      {
+        id: 'slow-1', kind: 'text', title: '第一条记录', content: 'first', sourceApp: 'Notepad',
+        copiedAt: '2026-07-24T04:00:00.000Z', pinned: false, formats: ['text'], searchTerms: [],
+      },
+      {
+        id: 'slow-2', kind: 'text', title: 'nginx 配置', content: 'nginx reload', sourceApp: 'Terminal',
+        copiedAt: '2026-07-24T03:00:00.000Z', pinned: false, formats: ['text'], searchTerms: [],
+      },
+    ]
+    clipboardMocks.pasteText.mockResolvedValue({ copied: true, pasted: true, requiresElevation: false, panelHidden: false })
+
+    const wrapper = mount(App, { attachTo: document.body })
+    await flushPromises()
+
+    let resolveSlowSearch: ((page: { items: unknown[]; totalCount: number }) => void) | undefined
+    historyMocks.queryNativeHistory.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveSlowSearch = resolve
+    }))
+
+    const search = wrapper.get('[data-testid="search-input"]')
+    ;(search.element as HTMLElement).focus()
+    await search.setValue('nginx')
+    search.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+    await flushPromises()
+
+    // Open preview before slow search finishes -> must cancel delayed paste.
+    await wrapper.get('[data-testid="preview-clip-slow-1"]').trigger('click')
+    await wrapper.vm.$nextTick()
+
+    resolveSlowSearch?.({
+      items: [{
+        id: 'slow-2', kind: 'text', title: 'nginx 配置', content: 'nginx reload', sourceApp: 'Terminal',
+        copiedAt: '2026-07-24T03:00:00.000Z', pinned: false, formats: ['text'], searchTerms: [], payloadLoaded: false,
+      }],
+      totalCount: 1,
+    })
+    await flushPromises()
+    expect(clipboardMocks.pasteText).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('cancels pending queryWithRetry timers on unmount so no orphaned native queries fire afterward', async () => {
+    vi.useFakeTimers()
+    historyMocks.queryNativeHistory.mockReset().mockImplementation(() => new Promise(() => undefined))
+
+    const wrapper = mount(App)
+    await flushPromises()
+    expect(historyMocks.queryNativeHistory).toHaveBeenCalledTimes(1)
+
+    wrapper.unmount()
+    await vi.advanceTimersByTimeAsync(5_000)
+    await flushPromises()
+    expect(historyMocks.queryNativeHistory).toHaveBeenCalledTimes(1)
   })
 })

@@ -1,6 +1,16 @@
 import type { Component } from 'vue'
 import type { ClipboardItem, ClipKind, ClipKindFilter } from '../domain/clipboard'
+import type { HighlightSegment } from '../domain/searchHighlight'
 import type { Locale, MessageKey } from '../i18n'
+
+export interface QuickClipRowView {
+  clip: ClipboardItem
+  contentSegments: HighlightSegment[]
+  sourceSegments: HighlightSegment[]
+  badgeKind: 'ocr' | 'phonetic' | 'ocrStatus' | null
+  badgeText: string
+  missingFilesLabel: string | null
+}
 
 export interface QuickPanelState {
   inert: boolean
@@ -20,6 +30,7 @@ export interface QuickPanelState {
   windowModeTransitioning: boolean
   windowActionInFlight: boolean
   query: string
+  searchLoading: boolean
   quickSourceFilter: string
   permanentSearch: boolean
   sourceSuggestions: string[]
@@ -35,6 +46,7 @@ export interface QuickPanelState {
   historyState: 'loading' | 'ready' | 'error'
   selectionAnnouncement: string
   visibleItems: ClipboardItem[]
+  visibleRows: QuickClipRowView[]
   nativeHistoryTotalCount: number
   selectedId: string
   nativeHistoryNextCursor?: string
@@ -47,13 +59,6 @@ export interface QuickPanelState {
 export interface QuickPanelHelpers {
   t: (key: MessageKey, replacements?: Record<string, string | number>) => string
   kindIcon: (kind: ClipKind) => Component
-  highlightSegments: (text: string) => Array<{ text: string; matched: boolean }>
-  quickClipText: (clip: ClipboardItem) => string
-  isOcrOnlyMatch: (clip: ClipboardItem) => boolean
-  isPhoneticOnlyMatch: (clip: ClipboardItem) => boolean
-  ocrStatusLabel: (clip: ClipboardItem) => string
-  hasMissingFiles: (clip: ClipboardItem) => boolean
-  fileAvailabilityLabel: (clip: ClipboardItem) => string
   clipResultId: (id: string) => string
   directPasteAriaShortcuts: (index: number) => string | undefined
   directPasteLabel: (index: number) => string

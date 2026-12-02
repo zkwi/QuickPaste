@@ -434,39 +434,49 @@ impl OcrEngineAdapter for PlatformAdapter {
     }
 }
 
+fn recognize_with_cached_engine<E, C, R, F>(
+    cached_engine: &mut Option<E>,
+    mut create_engine: C,
+    mut recognize: R,
+    mut on_cache_invalidated: F,
+) -> Result<Option<String>, OcrFailure>
+where
+    C: FnMut() -> Result<Option<E>, OcrFailure>,
+    R: FnMut(&E) -> Result<String, OcrFailure>,
+    F: FnMut(),
+{
+    if let Some(engine) = cached_engine.as_ref() {
+        match recognize(engine) {
+            Ok(text) => return Ok(Some(text)),
+            Err(_) => {
+                *cached_engine = None;
+                on_cache_invalidated();
+            }
+        }
+    }
+    let Some(engine) = create_engine()? else {
+        return Ok(None);
+    };
+    let text = recognize(&engine)?;
+    *cached_engine = Some(engine);
+    Ok(Some(text))
+}
+
 #[cfg(target_os = "windows")]
 #[derive(Default)]
 struct PlatformAdapter {
     initialized: bool,
+    cached_max_dimension: Option<u32>,
+    cached_engine: Option<windows::Media::Ocr::OcrEngine>,
 }
 
 #[cfg(target_os = "windows")]
-impl OcrEngineAdapter for PlatformAdapter {
-    fn initialize_mta(&mut self) -> Result<(), OcrFailure> {
-        use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
-        unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.map_err(|_| OcrFailure::Winrt)?;
-        self.initialized = true;
-        Ok(())
-    }
-
-    fn uninitialize_mta(&mut self) {
-        if self.initialized {
-            unsafe { windows::Win32::System::WinRT::RoUninitialize() };
-            self.initialized = false;
-        }
-    }
-
-    fn max_image_dimension(&mut self) -> Result<u32, OcrFailure> {
-        windows::Media::Ocr::OcrEngine::MaxImageDimension().map_err(|_| OcrFailure::Winrt)
-    }
-
-    fn recognize_gray8(&mut self, image: &PreparedImage) -> Result<Option<String>, OcrFailure> {
+impl PlatformAdapter {
+    fn create_winrt_engine() -> Result<Option<windows::Media::Ocr::OcrEngine>, OcrFailure> {
         use windows::{
             core::{Interface, HSTRING},
             Globalization::Language,
-            Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap},
             Media::Ocr::OcrEngine,
-            Storage::Streams::DataWriter,
         };
 
         let languages = OcrEngine::AvailableRecognizerLanguages().map_err(|_| OcrFailure::Winrt)?;
@@ -504,6 +514,45 @@ impl OcrEngineAdapter for PlatformAdapter {
         if Interface::as_raw(&engine).is_null() {
             return Ok(None);
         }
+        Ok(Some(engine))
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl OcrEngineAdapter for PlatformAdapter {
+    fn initialize_mta(&mut self) -> Result<(), OcrFailure> {
+        use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
+        unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.map_err(|_| OcrFailure::Winrt)?;
+        self.initialized = true;
+        Ok(())
+    }
+
+    fn uninitialize_mta(&mut self) {
+        // 先释放所有 WinRT 接口，再卸载 MTA 公寓。
+        self.cached_engine = None;
+        self.cached_max_dimension = None;
+        if self.initialized {
+            unsafe { windows::Win32::System::WinRT::RoUninitialize() };
+            self.initialized = false;
+        }
+    }
+
+    fn max_image_dimension(&mut self) -> Result<u32, OcrFailure> {
+        if let Some(dimension) = self.cached_max_dimension {
+            return Ok(dimension);
+        }
+        let dimension =
+            windows::Media::Ocr::OcrEngine::MaxImageDimension().map_err(|_| OcrFailure::Winrt)?;
+        self.cached_max_dimension = Some(dimension);
+        Ok(dimension)
+    }
+
+    fn recognize_gray8(&mut self, image: &PreparedImage) -> Result<Option<String>, OcrFailure> {
+        use windows::{
+            Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap},
+            Storage::Streams::DataWriter,
+        };
+
         let writer = DataWriter::new().map_err(|_| OcrFailure::Winrt)?;
         writer
             .WriteBytes(&image.gray8)
@@ -514,12 +563,23 @@ impl OcrEngineAdapter for PlatformAdapter {
         let bitmap =
             SoftwareBitmap::CreateCopyFromBuffer(&buffer, BitmapPixelFormat::Gray8, width, height)
                 .map_err(|_| OcrFailure::Winrt)?;
-        let result = engine
-            .RecognizeAsync(&bitmap)
-            .and_then(|operation| operation.get())
-            .map_err(|_| OcrFailure::Winrt)?;
-        let text = result.Text().map_err(|_| OcrFailure::Winrt)?;
-        Ok(Some(text.to_string()))
+
+        let cached_max_dimension = &mut self.cached_max_dimension;
+        recognize_with_cached_engine(
+            &mut self.cached_engine,
+            Self::create_winrt_engine,
+            |engine| {
+                let result = engine
+                    .RecognizeAsync(&bitmap)
+                    .and_then(|operation| operation.get())
+                    .map_err(|_| OcrFailure::Winrt)?;
+                let text = result.Text().map_err(|_| OcrFailure::Winrt)?;
+                Ok(text.to_string())
+            },
+            || {
+                *cached_max_dimension = None;
+            },
+        )
     }
 }
 
@@ -895,5 +955,65 @@ mod tests {
             runtime.commit_if_current(after_restore, || "restored database"),
             Some("restored database")
         );
+    }
+
+    #[test]
+    fn cached_ocr_engine_reuses_instance_and_invalidates_then_retries_once_on_failure() {
+        let mut cached_engine: Option<u32> = None;
+        let mut created = 0u32;
+        let mut invalidated = 0u32;
+
+        // 首次识别创建并缓存实例。
+        let first = recognize_with_cached_engine(
+            &mut cached_engine,
+            || {
+                created += 1;
+                Ok(Some(created))
+            },
+            |engine| Ok(format!("ok-{engine}")),
+            || invalidated += 1,
+        )
+        .expect("first recognition succeeds");
+        assert_eq!(first.as_deref(), Some("ok-1"));
+        assert_eq!(created, 1);
+        assert_eq!(invalidated, 0);
+        assert_eq!(cached_engine, Some(1));
+
+        // 二次识别直接复用缓存，不重建引擎。
+        let second = recognize_with_cached_engine(
+            &mut cached_engine,
+            || {
+                created += 1;
+                Ok(Some(created))
+            },
+            |engine| Ok(format!("reuse-{engine}")),
+            || invalidated += 1,
+        )
+        .expect("second recognition reuses cached engine");
+        assert_eq!(second.as_deref(), Some("reuse-1"));
+        assert_eq!(created, 1);
+        assert_eq!(invalidated, 0);
+
+        // 缓存实例出错时清空缓存并重试一次，新实例成功并更新缓存。
+        let third = recognize_with_cached_engine(
+            &mut cached_engine,
+            || {
+                created += 1;
+                Ok(Some(created))
+            },
+            |engine| {
+                if *engine == 1 {
+                    Err(OcrFailure::Winrt)
+                } else {
+                    Ok(format!("recovered-{engine}"))
+                }
+            },
+            || invalidated += 1,
+        )
+        .expect("error invalidates cached engine and retries once");
+        assert_eq!(third.as_deref(), Some("recovered-2"));
+        assert_eq!(created, 2);
+        assert_eq!(invalidated, 1);
+        assert_eq!(cached_engine, Some(2));
     }
 }

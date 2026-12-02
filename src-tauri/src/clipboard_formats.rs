@@ -4,6 +4,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::Serialize;
 
 pub(crate) const MAX_FORMAT_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_CAPTURED_HTML_BYTES: usize = 512 * 1024;
 pub(crate) const MAX_FILES: usize = 256;
 pub(crate) const MAX_RTF_BASE64_INPUT_BYTES: usize = MAX_FORMAT_BYTES.div_ceil(3) * 4;
 pub(crate) const MAX_CLIPBOARD_IMAGE_SOURCE_BYTES: usize = 64 * 1024 * 1024;
@@ -181,8 +182,45 @@ pub(crate) fn capture_file_metadata(
         .collect()
 }
 
+fn path_is_unc_or_network_syntax(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    raw.starts_with(r"\\") || raw.starts_with("//")
+}
+
+#[cfg(target_os = "windows")]
+fn path_drive_is_remote_or_unknown(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    use windows::{core::PCWSTR, Win32::Storage::FileSystem::GetDriveTypeW};
+
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return false;
+    };
+    match prefix.kind() {
+        Prefix::UNC(..) | Prefix::VerbatimUNC(..) => true,
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+            let root = [u16::from(letter), b':' as u16, b'\\' as u16, 0];
+            // DRIVE_UNKNOWN (0) / DRIVE_NO_ROOT_DIR (1) / DRIVE_REMOTE (4) 跳过触网穿透探测。
+            matches!(unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) }, 0 | 1 | 4)
+        }
+        _ => true,
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn path_drive_is_remote_or_unknown(_path: &Path) -> bool {
+    false
+}
+
+fn should_skip_file_metadata_probe(path: &Path) -> bool {
+    path_is_unc_or_network_syntax(path) || path_drive_is_remote_or_unknown(path)
+}
+
 fn system_metadata(path: &Path) -> Option<FileMetadataSnapshot> {
-    let metadata = std::fs::metadata(path).ok()?;
+    if should_skip_file_metadata_probe(path) {
+        return None;
+    }
+    // 使用 symlink_metadata 避免穿透重解析点/符号链接/云占位符触发网络或云端阻塞。
+    let metadata = std::fs::symlink_metadata(path).ok()?;
     Some(FileMetadataSnapshot {
         directory: metadata.is_dir(),
         size: metadata.is_file().then_some(metadata.len()),
@@ -235,11 +273,13 @@ pub(crate) fn capture_package_from(
     match reader.probe_html() {
         ClipboardFormatProbe::Absent => {}
         ClipboardFormatProbe::Failed => push_omitted(&mut package, ClipboardFormatKind::Html),
-        ClipboardFormatProbe::Present(size) if size > MAX_FORMAT_BYTES => {
+        ClipboardFormatProbe::Present(size) if size > MAX_CAPTURED_HTML_BYTES => {
             push_omitted(&mut package, ClipboardFormatKind::Html)
         }
         ClipboardFormatProbe::Present(_) => match reader.read_html() {
-            Ok(Some(html)) if !html.is_empty() => package.html = Some(html),
+            Ok(Some(html)) if !html.is_empty() && html.len() <= MAX_CAPTURED_HTML_BYTES => {
+                package.html = Some(html);
+            }
             Ok(_) | Err(()) => push_omitted(&mut package, ClipboardFormatKind::Html),
         },
     }
@@ -265,8 +305,8 @@ pub(crate) fn capture_package_from(
     }
 
     match reader.probe_files() {
-        ClipboardFormatProbe::Absent => {}
-        ClipboardFormatProbe::Failed | ClipboardFormatProbe::Present(0) => return Err(()),
+        ClipboardFormatProbe::Absent | ClipboardFormatProbe::Present(0) => {}
+        ClipboardFormatProbe::Failed => return Err(()),
         ClipboardFormatProbe::Present(count) if count > MAX_FILES => {
             push_omitted(&mut package, ClipboardFormatKind::Files)
         }
@@ -372,29 +412,54 @@ fn encoded_windows_image_dimensions_are_safe(encoding: WindowsImageEncoding, byt
 }
 
 #[cfg(target_os = "windows")]
+struct GlobalLockGuard(windows::Win32::Foundation::HGLOBAL);
+
+#[cfg(target_os = "windows")]
+impl Drop for GlobalLockGuard {
+    fn drop(&mut self) {
+        let _ = unsafe { windows::Win32::System::Memory::GlobalUnlock(self.0) };
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn probe_windows_image_format(
     format: u32,
     encoding: WindowsImageEncoding,
 ) -> ClipboardFormatProbe<usize> {
+    use windows::Win32::{
+        Foundation::HGLOBAL,
+        System::{
+            DataExchange::GetClipboardData,
+            Memory::{GlobalLock, GlobalSize},
+        },
+    };
+
     if !clipboard_win::raw::is_format_avail(format) {
         return ClipboardFormatProbe::Absent;
     }
-    let Some(size) = clipboard_win::raw::size(format).map(|size| size.get()) else {
+    let Ok(handle) = (unsafe { GetClipboardData(format) }) else {
         return ClipboardFormatProbe::Failed;
     };
+    if handle.0.is_null() {
+        return ClipboardFormatProbe::Failed;
+    }
+    let global = HGLOBAL(handle.0);
+    let size = unsafe { GlobalSize(global) };
     if size == 0 || size > MAX_CLIPBOARD_IMAGE_SOURCE_BYTES {
         return ClipboardFormatProbe::Present(MAX_CLIPBOARD_IMAGE_SOURCE_BYTES + 1);
     }
-    let mut bytes = Vec::new();
-    if clipboard_win::raw::get_vec(format, &mut bytes).is_err() {
+    let ptr = unsafe { GlobalLock(global) };
+    if ptr.is_null() {
         return ClipboardFormatProbe::Failed;
     }
-    if bytes.len() > MAX_CLIPBOARD_IMAGE_SOURCE_BYTES
-        || !encoded_windows_image_dimensions_are_safe(encoding, &bytes)
-    {
+    let _unlock = GlobalLockGuard(global);
+    // 原地只读头部（PNG 24 字节 / DIBV5 124 字节），避免整图堆拷贝。
+    let header_len = size.min(256);
+    let header = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), header_len) };
+    if !encoded_windows_image_dimensions_are_safe(encoding, header) {
         return ClipboardFormatProbe::Present(MAX_CLIPBOARD_IMAGE_SOURCE_BYTES + 1);
     }
-    ClipboardFormatProbe::Present(size.max(bytes.len()))
+    ClipboardFormatProbe::Present(size)
 }
 
 fn enrich_file_metadata(
@@ -1013,6 +1078,162 @@ pub(crate) fn read_format_package_for_verification() -> PackageReadOutcome {
     PackageReadOutcome::Retryable
 }
 
+pub(crate) fn build_dibv5_from_rgba(width: usize, height: usize, rgba: &[u8]) -> Option<Vec<u8>> {
+    if !clipboard_rgba_layout_is_safe(width, height, rgba.len()) {
+        return None;
+    }
+    let width_i32 = i32::try_from(width).ok()?;
+    let height_i32 = i32::try_from(height).ok()?;
+    let image_size = u32::try_from(rgba.len()).ok()?;
+    const HEADER_SIZE: usize = 124;
+    const BI_BITFIELDS: u32 = 3;
+    const LCS_SRGB: u32 = 0x7352_4742;
+    const LCS_GM_IMAGES: u32 = 4;
+
+    let mut buffer = Vec::with_capacity(HEADER_SIZE.checked_add(rgba.len())?);
+    let mut header = [0_u8; HEADER_SIZE];
+    header[0..4].copy_from_slice(&(HEADER_SIZE as u32).to_le_bytes());
+    header[4..8].copy_from_slice(&width_i32.to_le_bytes());
+    header[8..12].copy_from_slice(&height_i32.to_le_bytes());
+    header[12..14].copy_from_slice(&1_u16.to_le_bytes());
+    header[14..16].copy_from_slice(&32_u16.to_le_bytes());
+    header[16..20].copy_from_slice(&BI_BITFIELDS.to_le_bytes());
+    header[20..24].copy_from_slice(&image_size.to_le_bytes());
+    header[40..44].copy_from_slice(&0x00FF_0000_u32.to_le_bytes());
+    header[44..48].copy_from_slice(&0x0000_FF00_u32.to_le_bytes());
+    header[48..52].copy_from_slice(&0x0000_00FF_u32.to_le_bytes());
+    header[52..56].copy_from_slice(&0xFF00_0000_u32.to_le_bytes());
+    header[56..60].copy_from_slice(&LCS_SRGB.to_le_bytes());
+    header[108..112].copy_from_slice(&LCS_GM_IMAGES.to_le_bytes());
+    buffer.extend_from_slice(&header);
+
+    let row_bytes = width.checked_mul(4)?;
+    for row in rgba.chunks_exact(row_bytes).rev() {
+        for pixel in row.chunks_exact(4) {
+            buffer.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+        }
+    }
+    Some(buffer)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) enum WindowsClipboardPngRead {
+    Captured { png: Vec<u8>, sequence: Option<u64> },
+    Absent,
+    Retryable,
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn read_windows_clipboard_png() -> WindowsClipboardPngRead {
+    let Some(png_format) = clipboard_win::raw::register_format("PNG").map(|code| code.get()) else {
+        return WindowsClipboardPngRead::Absent;
+    };
+    let before = clipboard_win::raw::seq_num().map(|sequence| u64::from(sequence.get()));
+    let guard = match clipboard_win::Clipboard::new() {
+        Ok(guard) => guard,
+        Err(_) => {
+            crate::diagnostics::clipboard_failure("clipboard-open");
+            return WindowsClipboardPngRead::Retryable;
+        }
+    };
+    match probe_windows_image_format(png_format, WindowsImageEncoding::Png) {
+        ClipboardFormatProbe::Absent => {
+            drop(guard);
+            return WindowsClipboardPngRead::Absent;
+        }
+        ClipboardFormatProbe::Failed => {
+            drop(guard);
+            crate::diagnostics::clipboard_failure("image-read");
+            return WindowsClipboardPngRead::Retryable;
+        }
+        ClipboardFormatProbe::Present(size) if size > MAX_CLIPBOARD_IMAGE_SOURCE_BYTES => {
+            drop(guard);
+            return WindowsClipboardPngRead::Absent;
+        }
+        ClipboardFormatProbe::Present(_) => {}
+    }
+    let mut png = Vec::new();
+    let read_result = clipboard_win::raw::get_vec(png_format, &mut png);
+    drop(guard);
+    let after = clipboard_win::raw::seq_num().map(|sequence| u64::from(sequence.get()));
+    if before != after {
+        crate::diagnostics::clipboard_failure("sequence-changed");
+        return WindowsClipboardPngRead::Retryable;
+    }
+    match read_result {
+        Ok(_) if !png.is_empty() && png.len() <= MAX_CLIPBOARD_IMAGE_SOURCE_BYTES => {
+            WindowsClipboardPngRead::Captured {
+                png,
+                sequence: after,
+            }
+        }
+        Ok(_) => WindowsClipboardPngRead::Absent,
+        Err(_) => {
+            crate::diagnostics::clipboard_failure("image-read");
+            WindowsClipboardPngRead::Retryable
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn write_image_package(
+    png_bytes: &[u8],
+    dibv5_bytes: &[u8],
+) -> Result<Option<u64>, String> {
+    const CF_DIBV5: u32 = 17;
+
+    if png_bytes.is_empty() || png_bytes.len() > MAX_CLIPBOARD_IMAGE_SOURCE_BYTES {
+        return Err("剪贴板 PNG 超过 64 MiB 限制".into());
+    }
+    let png_format = clipboard_win::raw::register_format("PNG")
+        .map(|format| format.get())
+        .ok_or("无法注册 PNG 剪贴板格式")?;
+    let internal_write_format =
+        clipboard_win::raw::register_format(QUICKPASTE_INTERNAL_WRITE_FORMAT)
+            .map(|format| format.get())
+            .ok_or("无法注册 QuickPaste 剪贴板写入标记")?;
+
+    crate::retry_clipboard_write(
+        || {
+            let guard = clipboard_win::Clipboard::new().map_err(|error| error.to_string())?;
+            clipboard_win::raw::empty().map_err(|error| error.to_string())?;
+            clipboard_win::raw::set_without_clear(internal_write_format, &[1])
+                .map_err(|error| error.to_string())?;
+            clipboard_win::raw::set_without_clear(png_format, png_bytes)
+                .map_err(|error| error.to_string())?;
+            clipboard_win::raw::set_without_clear(CF_DIBV5, dibv5_bytes)
+                .map_err(|error| error.to_string())?;
+            drop(guard);
+            Ok(clipboard_win::raw::seq_num().map(|sequence| u64::from(sequence.get())))
+        },
+        |_: &String| true,
+    )
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn write_plain_text_internal(text: &str) -> Result<Option<u64>, String> {
+    use clipboard_win::options::NoClear;
+
+    let internal_write_format =
+        clipboard_win::raw::register_format(QUICKPASTE_INTERNAL_WRITE_FORMAT)
+            .map(|format| format.get())
+            .ok_or("无法注册 QuickPaste 剪贴板写入标记")?;
+
+    crate::retry_clipboard_write(
+        || {
+            let guard = clipboard_win::Clipboard::new().map_err(|error| error.to_string())?;
+            clipboard_win::raw::empty().map_err(|error| error.to_string())?;
+            clipboard_win::raw::set_without_clear(internal_write_format, &[1])
+                .map_err(|error| error.to_string())?;
+            clipboard_win::raw::set_string_with(text, NoClear)
+                .map_err(|error| error.to_string())?;
+            drop(guard);
+            Ok(clipboard_win::raw::seq_num().map(|sequence| u64::from(sequence.get())))
+        },
+        |_: &String| true,
+    )
+}
+
 #[cfg(target_os = "windows")]
 pub(crate) fn write_format_package(package: &FormatPackage) -> Result<Option<u64>, String> {
     use clipboard_win::options::NoClear;
@@ -1612,19 +1833,39 @@ mod tests {
     }
 
     #[test]
-    fn advertised_failed_or_zero_file_count_is_retryable() {
-        for file_probe in [
-            ClipboardFormatProbe::Failed,
-            ClipboardFormatProbe::Present(0),
-        ] {
-            let reader = FakeReader {
-                plain: Ok(Some("plain".into())),
-                file_probe,
-                ..FakeReader::default()
-            };
+    fn advertised_failed_file_count_is_retryable_while_empty_hdrop_is_ignored() {
+        let failed = FakeReader {
+            plain: Ok(Some("plain".into())),
+            file_probe: ClipboardFormatProbe::Failed,
+            ..FakeReader::default()
+        };
+        assert!(capture_package_from(&failed).is_err());
 
-            assert!(capture_package_from(&reader).is_err());
-        }
+        let empty_with_plain = FakeReader {
+            plain: Ok(Some("plain".into())),
+            file_probe: ClipboardFormatProbe::Present(0),
+            ..FakeReader::default()
+        };
+        let package =
+            capture_package_from(&empty_with_plain).expect("empty CF_HDROP must not retry");
+        assert_eq!(package.plain_text.as_deref(), Some("plain"));
+        assert!(package.files.is_empty());
+        assert_eq!(empty_with_plain.file_reads.get(), 0);
+
+        let empty_only = FakeReader {
+            plain: Ok(None),
+            file_probe: ClipboardFormatProbe::Present(0),
+            ..FakeReader::default()
+        };
+        let empty_package = capture_package_from(&empty_only).expect("empty CF_HDROP is ignored");
+        assert!(package_payload(&empty_package).is_none());
+        assert!(matches!(
+            classify_package_read(Some(88), Some(88), Ok(empty_package)),
+            PackageReadOutcome::Ignored {
+                sequence: Some(88),
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -1829,5 +2070,99 @@ mod tests {
                 sequence: Some(41)
             } if package == FormatPackage::default()
         ));
+    }
+
+    #[test]
+    fn oversized_html_is_omitted_while_keeping_plain_text_and_bounding_captured_html() {
+        let bounded = FakeReader {
+            plain: Ok(Some("正文保留".into())),
+            html_probe: ClipboardFormatProbe::Present(MAX_CAPTURED_HTML_BYTES),
+            html: Ok(Some("a".repeat(MAX_CAPTURED_HTML_BYTES))),
+            ..FakeReader::default()
+        };
+        let bounded_package = capture_package_from(&bounded).expect("bounded HTML is captured");
+        assert_eq!(bounded_package.plain_text.as_deref(), Some("正文保留"));
+        assert_eq!(
+            bounded_package.html.as_deref().map(str::len),
+            Some(MAX_CAPTURED_HTML_BYTES)
+        );
+        assert!(bounded_package.omitted_formats.is_empty());
+
+        let probe_oversized = FakeReader {
+            plain: Ok(Some("正文保留".into())),
+            html_probe: ClipboardFormatProbe::Present(MAX_CAPTURED_HTML_BYTES + 1),
+            html: Ok(Some("不应读取".into())),
+            ..FakeReader::default()
+        };
+        let probe_package =
+            capture_package_from(&probe_oversized).expect("oversized HTML probe degrades");
+        assert_eq!(probe_package.plain_text.as_deref(), Some("正文保留"));
+        assert!(probe_package.html.is_none());
+        assert_eq!(probe_oversized.html_reads.get(), 0);
+        assert_eq!(
+            probe_package.omitted_formats,
+            vec![ClipboardFormatKind::Html]
+        );
+
+        let read_oversized = FakeReader {
+            plain: Ok(Some("正文保留".into())),
+            html_probe: ClipboardFormatProbe::Present(128),
+            html: Ok(Some("b".repeat(MAX_CAPTURED_HTML_BYTES + 1))),
+            ..FakeReader::default()
+        };
+        let read_package =
+            capture_package_from(&read_oversized).expect("oversized HTML body degrades");
+        assert_eq!(read_package.plain_text.as_deref(), Some("正文保留"));
+        assert!(read_package.html.is_none());
+        assert_eq!(
+            read_package.omitted_formats,
+            vec![ClipboardFormatKind::Html]
+        );
+    }
+
+    #[test]
+    fn network_and_unc_paths_skip_penetrating_file_metadata_probes() {
+        assert!(should_skip_file_metadata_probe(Path::new(
+            r"\\server\share\offline.txt"
+        )));
+        assert!(should_skip_file_metadata_probe(Path::new(
+            "//server/share/offline.txt"
+        )));
+        assert!(should_skip_file_metadata_probe(Path::new(
+            r"\\?\UNC\server\share\offline.txt"
+        )));
+        assert!(system_metadata(Path::new(r"\\nonexistent-host\share\file.txt")).is_none());
+
+        let executable = std::env::current_exe().expect("current test executable");
+        assert!(!should_skip_file_metadata_probe(&executable));
+        let local = system_metadata(&executable).expect("local file metadata via symlink_metadata");
+        assert!(!local.directory);
+        assert!(local.size.is_some_and(|size| size > 0));
+    }
+
+    #[test]
+    fn dibv5_builder_produces_valid_bottom_up_bgra_payload_matching_dimensions() {
+        // 2x2 RGBA: top row = [red, green], bottom row = [blue, white]
+        let rgba = vec![
+            255, 0, 0, 255, 0, 255, 0, 200, // row 0 (top)
+            0, 0, 255, 128, 255, 255, 255, 255, // row 1 (bottom)
+        ];
+        let dibv5 = build_dibv5_from_rgba(2, 2, &rgba).expect("valid DIBV5 payload");
+        assert_eq!(dibv5.len(), 124 + rgba.len());
+        #[cfg(target_os = "windows")]
+        assert!(encoded_windows_image_dimensions_are_safe(
+            WindowsImageEncoding::DibV5,
+            &dibv5
+        ));
+        // Bottom-up BGRA: row 1 comes first ([255,0,0,128], [255,255,255,255]), then row 0 ([0,0,255,255], [0,255,0,200])
+        assert_eq!(
+            &dibv5[124..],
+            &[
+                255, 0, 0, 128, 255, 255, 255, 255, // bottom row BGRA
+                0, 0, 255, 255, 0, 255, 0, 200, // top row BGRA
+            ]
+        );
+        assert!(build_dibv5_from_rgba(2, 2, &rgba[..4]).is_none());
+        assert!(build_dibv5_from_rgba(MAX_CLIPBOARD_IMAGE_DIMENSION + 1, 1, &[]).is_none());
     }
 }

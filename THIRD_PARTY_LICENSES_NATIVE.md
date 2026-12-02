@@ -2,9 +2,9 @@
 
 本文件由 `node scripts/generate-native-notices.mjs` 从 Tauri 使用的本机 NSIS 工具缓存和 Cargo 锁定的 `libsqlite3-sys` bundled source 生成。
 
-## NSIS 3.11
+## NSIS 3.13
 
-QuickPaste 安装包由 NSIS 3.11 生成，并使用其 LZMA 压缩模块。下面完整保留 NSIS 分发包的 `COPYING`，其中包括 zlib/libpng、bzip2、Common Public License 1.0 以及 LZMA special exception。QuickPaste 没有修改 NSIS 或其压缩模块。
+QuickPaste 安装包由 NSIS 3.13 生成，并使用其 LZMA 压缩模块。下面完整保留 NSIS 分发包的 `COPYING`，其中包括 zlib/libpng、bzip2、Common Public License 1.0 以及 LZMA special exception。QuickPaste 没有修改 NSIS 或其压缩模块。
 
 上游：<https://nsis.sourceforge.io/>
 
@@ -12,7 +12,7 @@ QuickPaste 安装包由 NSIS 3.11 生成，并使用其 LZMA 压缩模块。下�
 COPYRIGHT
 ---------
 
-Copyright (C) 1999-2025 Contributors
+Copyright (C) 1999-2026 Contributors
 
 More detailed copyright information can be found in the individual source code files.
 

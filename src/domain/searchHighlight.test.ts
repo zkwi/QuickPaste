@@ -61,9 +61,55 @@ describe('search highlighter', () => {
     const highlighter = createSearchHighlighter('   ')
 
     expect(highlighter.hasTerms).toBe(false)
+    expect(highlighter.hasMatch('原始内容')).toBe(false)
     expect(highlighter.segments('原始内容')).toEqual([
       { text: '原始内容', matched: false },
     ])
     expect(highlighter.preview('原始内容')).toBe('原始内容')
+  })
+
+  it('reports literal matches via hasMatch without segment allocation', () => {
+    const highlighter = createSearchHighlighter('ＴＡＵＲＩ ffi')
+
+    expect(highlighter.hasMatch('Tauri desktop')).toBe(true)
+    expect(highlighter.hasMatch('oﬃce suite')).toBe(true)
+    expect(highlighter.hasMatch('completely unrelated')).toBe(false)
+    expect(highlighter.hasMatch('')).toBe(false)
+  })
+
+  it('bounds preview scanning on very long text and keeps UTF-16 surrogate pairs intact', () => {
+    const highlighter = createSearchHighlighter('TARGET')
+    const prefix = '🚀🧪'.repeat(6_000)
+    const suffix = '𠀀🎉'.repeat(6_000)
+    const content = `${prefix} TARGET ${suffix}`
+    const preview = highlighter.preview(content)
+
+    expect(preview).toMatch(/^….*TARGET.*…$/)
+    expect([...preview].length).toBeLessThanOrEqual(110)
+    expect(highlighter.hasMatch(preview)).toBe(true)
+    // Verify no lone/unpaired UTF-16 surrogate code units exist at slice edges.
+    for (let index = 0; index < preview.length; index += 1) {
+      const code = preview.charCodeAt(index)
+      if (code >= 0xd800 && code <= 0xdbff) {
+        const next = preview.charCodeAt(index + 1)
+        expect(next >= 0xdc00 && next <= 0xdfff).toBe(true)
+        index += 1
+      } else {
+        expect(code >= 0xdc00 && code <= 0xdfff).toBe(false)
+      }
+    }
+  })
+
+  it('keeps end-anchored preview full width without leading truncation on short astral text', () => {
+    const highlighter = createSearchHighlighter('end')
+    const exact96Emoji = `${'😀'.repeat(93)}end`
+    expect(highlighter.preview(exact96Emoji)).toBe(exact96Emoji)
+
+    const long97Emoji = `${'😀'.repeat(94)}end`
+    const preview = highlighter.preview(long97Emoji)
+    expect(preview.startsWith('…')).toBe(true)
+    expect(preview.endsWith('end')).toBe(true)
+    expect(preview.endsWith('…')).toBe(false)
+    expect([...preview].length).toBe(97)
   })
 })

@@ -45,7 +45,7 @@ npm run licenses:rust
 | [chrono](https://github.com/chronotope/chrono) | 0.4.45 | `MIT OR Apache-2.0` |
 | [clipboard-win](https://github.com/DoumanAsh/clipboard-win) | 5.4.1 | `BSL-1.0` |
 | [const-oid](https://github.com/RustCrypto/formats) | 0.10.2 | `Apache-2.0 OR MIT` |
-| [cookie](https://github.com/SergioBenitez/cookie-rs) | 0.18.1 | `MIT OR Apache-2.0` |
+| [cookie](https://github.com/SergioBenitez/cookie-rs) | 0.18.3 | `MIT OR Apache-2.0` |
 | [cpufeatures](https://github.com/RustCrypto/utils) | 0.2.17 | `MIT OR Apache-2.0` |
 | [cpufeatures](https://github.com/RustCrypto/utils) | 0.3.0 | `MIT OR Apache-2.0` |
 | [crc32fast](https://github.com/srijs/rust-crc32fast) | 1.5.0 | `MIT OR Apache-2.0` |
@@ -87,7 +87,7 @@ npm run licenses:rust
 | [flate2](https://github.com/rust-lang/flate2-rs) | 1.1.9 | `MIT OR Apache-2.0` |
 | [fnv](https://github.com/servo/rust-fnv) | 1.0.7 | `Apache-2.0  OR  MIT` |
 | [foldhash](https://github.com/orlp/foldhash) | 0.2.0 | `Zlib` |
-| [form_urlencoded](https://github.com/servo/rust-url) | 1.2.2 | `MIT OR Apache-2.0` |
+| [form_urlencoded](https://github.com/servo/rust-url) | 1.2.3 | `MIT OR Apache-2.0` |
 | [futures-channel](https://github.com/rust-lang/futures-rs) | 0.3.32 | `MIT OR Apache-2.0` |
 | [futures-core](https://github.com/rust-lang/futures-rs) | 0.3.33 | `MIT OR Apache-2.0` |
 | [futures-macro](https://github.com/rust-lang/futures-rs) | 0.3.33 | `MIT OR Apache-2.0` |
@@ -281,7 +281,7 @@ npm run licenses:rust
 | [unicode-normalization](https://github.com/unicode-rs/unicode-normalization) | 0.1.24 | `MIT OR Apache-2.0` |
 | [unicode-segmentation](https://github.com/unicode-rs/unicode-segmentation) | 1.13.3 | `MIT OR Apache-2.0` |
 | [untrusted](https://github.com/briansmith/untrusted) | 0.9.0 | `ISC` |
-| [url](https://github.com/servo/rust-url) | 2.5.8 | `MIT OR Apache-2.0` |
+| [url](https://github.com/servo/rust-url) | 2.5.9 | `MIT OR Apache-2.0` |
 | [urlpattern](https://github.com/denoland/rust-urlpattern) | 0.3.0 | `MIT` |
 | [utf8_iter](https://github.com/hsivonen/utf8_iter) | 1.0.4 | `Apache-2.0 OR MIT` |
 | [uuid](https://github.com/uuid-rs/uuid) | 1.24.0 | `Apache-2.0 OR MIT` |
@@ -3516,7 +3516,7 @@ limitations under the License.
 </details>
 
 <details>
-<summary>Apache License 2.0（cookie 0.18.1）</summary>
+<summary>Apache License 2.0（cookie 0.18.3）</summary>
 
 <pre>
                               Apache License
@@ -4566,7 +4566,7 @@ limitations under the License.
 </details>
 
 <details>
-<summary>Apache License 2.0（atomic-waker 1.1.2、autocfg 1.5.1、base64 0.22.1、bitflags 1.3.2、bitflags 2.13.1、camino 1.2.4、cc 1.2.67、cfg-if 1.0.4、crossbeam-channel 0.5.16、crossbeam-utils 0.8.22、displaydoc 0.2.6、equivalent 1.0.2、fastrand 2.4.1、find-msvc-tools 0.1.9、flate2 1.1.9、fnv 1.0.7、form_urlencoded 1.2.2、glob 0.3.3、global-hotkey 0.8.0、hashbrown 0.12.3、hashbrown 0.16.1、hashbrown 0.17.1、heck 0.5.0、html5ever 0.38.0、httparse 1.10.1、hyper-rustls 0.27.9、idna 1.1.0、idna_adapter 1.2.2、indexmap 1.9.3、indexmap 2.14.0、lock_api 0.4.14、log 0.4.33、markup5ever 0.38.0、mime 0.3.17、muda 0.19.3、num-traits 0.2.19、once_cell 1.21.4、parking_lot 0.12.5、parking_lot_core 0.9.12、percent-encoding 2.3.2、pkg-config 0.3.33、png 0.17.16、png 0.18.1、regex-automata 0.4.16、regex-syntax 0.8.11、regex 1.13.1、ring 0.17.14、rustc_version 0.4.1、rustls 0.23.46、scopeguard 1.2.0、serde_with 3.21.0、serde_with_macros 3.21.0、servo_arc 0.4.3、smallvec 1.15.2、socket2 0.6.5、stable_deref_trait 1.2.1、string_cache 0.9.0、string_cache_codegen 0.6.1、tendril 0.5.1、tray-icon 0.24.1、unicode-normalization 0.1.24、unicode-segmentation 1.13.3、url 2.5.8、uuid 1.24.0、version_check 0.9.5、web_atoms 0.2.5、window-vibrancy 0.6.0、wry 0.55.1）</summary>
+<summary>Apache License 2.0（atomic-waker 1.1.2、autocfg 1.5.1、base64 0.22.1、bitflags 1.3.2、bitflags 2.13.1、camino 1.2.4、cc 1.2.67、cfg-if 1.0.4、crossbeam-channel 0.5.16、crossbeam-utils 0.8.22、displaydoc 0.2.6、equivalent 1.0.2、fastrand 2.4.1、find-msvc-tools 0.1.9、flate2 1.1.9、fnv 1.0.7、form_urlencoded 1.2.3、glob 0.3.3、global-hotkey 0.8.0、hashbrown 0.12.3、hashbrown 0.16.1、hashbrown 0.17.1、heck 0.5.0、html5ever 0.38.0、httparse 1.10.1、hyper-rustls 0.27.9、idna 1.1.0、idna_adapter 1.2.2、indexmap 1.9.3、indexmap 2.14.0、lock_api 0.4.14、log 0.4.33、markup5ever 0.38.0、mime 0.3.17、muda 0.19.3、num-traits 0.2.19、once_cell 1.21.4、parking_lot 0.12.5、parking_lot_core 0.9.12、percent-encoding 2.3.2、pkg-config 0.3.33、png 0.17.16、png 0.18.1、regex-automata 0.4.16、regex-syntax 0.8.11、regex 1.13.1、ring 0.17.14、rustc_version 0.4.1、rustls 0.23.46、scopeguard 1.2.0、serde_with 3.21.0、serde_with_macros 3.21.0、servo_arc 0.4.3、smallvec 1.15.2、socket2 0.6.5、stable_deref_trait 1.2.1、string_cache 0.9.0、string_cache_codegen 0.6.1、tendril 0.5.1、tray-icon 0.24.1、unicode-normalization 0.1.24、unicode-segmentation 1.13.3、url 2.5.9、uuid 1.24.0、version_check 0.9.5、web_atoms 0.2.5、window-vibrancy 0.6.0、wry 0.55.1）</summary>
 
 <pre>
                               Apache License

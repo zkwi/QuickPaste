@@ -182,6 +182,43 @@ fn resolve_existing_windows_path(
     normalize_canonical_windows_path(&canonical)
 }
 
+fn validate_png_data_url_header(value: &str, max_bytes: usize) -> Result<(), String> {
+    const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    // 前 32 个 Base64 字符对应 PNG 签名(8) + IHDR 长度(4) + "IHDR"(4) + 宽(4) + 高(4) = 24 字节。
+    const HEADER_BASE64_LEN: usize = 32;
+
+    let encoded = value
+        .strip_prefix(PNG_DATA_URL_PREFIX)
+        .ok_or_else(|| "图片必须是 PNG data URL".to_owned())?;
+    let max_encoded_bytes = max_bytes
+        .checked_add(2)
+        .and_then(|length| length.checked_div(3))
+        .and_then(|length| length.checked_mul(4))
+        .ok_or_else(|| "图片大小上限无效".to_owned())?;
+    if encoded.is_empty() || encoded.len() > max_encoded_bytes {
+        return Err("PNG 图片超过 64 MiB 限制".to_owned());
+    }
+    let header_encoded = encoded
+        .get(..HEADER_BASE64_LEN)
+        .ok_or_else(|| "图片不是有效的 PNG".to_owned())?;
+    let header = STANDARD
+        .decode(header_encoded)
+        .map_err(|_| "PNG data URL 的 Base64 无效".to_owned())?;
+    if header.len() < 24
+        || &header[..8] != PNG_SIGNATURE
+        || u32::from_be_bytes(header[8..12].try_into().unwrap_or_default()) != 13
+        || &header[12..16] != b"IHDR"
+    {
+        return Err("图片不是有效的 PNG".to_owned());
+    }
+    let width = u32::from_be_bytes(header[16..20].try_into().unwrap_or_default());
+    let height = u32::from_be_bytes(header[20..24].try_into().unwrap_or_default());
+    if width == 0 || height == 0 || width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION {
+        return Err("图片不是有效的 PNG".to_owned());
+    }
+    Ok(())
+}
+
 fn decode_png_data_url(value: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
     let encoded = value
         .strip_prefix(PNG_DATA_URL_PREFIX)
@@ -308,7 +345,8 @@ fn save_clipboard_image_with(
     adapter: &impl SystemActionAdapter,
     image_data_url: &str,
 ) -> Result<SaveImageResult, String> {
-    let png = decode_png_data_url(image_data_url, MAX_PNG_BYTES)?;
+    // 弹框前仅校验前缀、体积和 PNG 头，用户取消时不触发整图解码与重编码。
+    validate_png_data_url_header(image_data_url, MAX_PNG_BYTES)?;
     let Some(destination) = adapter.choose_png_destination()? else {
         return Ok(SaveImageResult::cancelled());
     };
@@ -324,10 +362,12 @@ fn save_clipboard_image_with(
     {
         return Err("保存路径必须是 PNG 文件".to_owned());
     }
+    let png = decode_png_data_url(image_data_url, MAX_PNG_BYTES)?;
     write_png_atomically_with(adapter, &destination, &png)?;
     Ok(SaveImageResult::saved())
 }
 
+#[derive(Default)]
 struct NativeSystemActions;
 
 impl SystemActionAdapter for NativeSystemActions {
@@ -640,6 +680,7 @@ fn choose_png_destination_in_current_sta() -> Result<Option<PathBuf>, String> {
             })
             .map_err(|_| "无法配置 Windows 保存对话框".to_owned())?;
     }
+    // 独立 STA 线程一律传 None：避免跨线程模态 AttachThreadInput 死锁及隐藏已禁用父窗口形成僵尸面板。
     match unsafe { dialog.Show(None) } {
         Ok(()) => {}
         Err(error) if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) => return Ok(None),
@@ -707,6 +748,7 @@ fn choose_history_backup_destination_in_current_sta() -> Result<Option<PathBuf>,
             .and_then(|()| dialog.SetFileTypes(&filters))
             .map_err(|_| "无法配置 Windows 历史备份保存对话框".to_owned())?;
     }
+    // 独立 STA 线程一律传 None，避免跨线程模态所有权绑定主 UI 线程输入队列。
     match unsafe { dialog.Show(None) } {
         Ok(()) => {}
         Err(error) if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) => return Ok(None),
@@ -764,6 +806,7 @@ fn choose_history_restore_source_in_current_sta() -> Result<Option<PathBuf>, Str
             .and_then(|()| dialog.SetFileTypes(&filters))
             .map_err(|_| "无法配置 Windows 历史恢复打开对话框".to_owned())?;
     }
+    // 独立 STA 线程一律传 None，避免跨线程模态所有权绑定主 UI 线程输入队列。
     match unsafe { dialog.Show(None) } {
         Ok(()) => {}
         Err(error) if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) => return Ok(None),
@@ -1457,5 +1500,39 @@ mod tests {
         assert!(atomic_replace_history_file(Path::new("a"), Path::new("b"))
             .expect_err("atomic history replace unsupported")
             .contains("不支持"));
+    }
+
+    #[test]
+    fn image_save_cancellation_skips_full_png_decode() {
+        // 合法 24 字节 PNG 头部 + 截断的损坏正文：若弹框前或取消时整图解码必报错。
+        let mut header_only_corrupt = Vec::with_capacity(48);
+        header_only_corrupt.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        header_only_corrupt.extend_from_slice(&13_u32.to_be_bytes());
+        header_only_corrupt.extend_from_slice(b"IHDR");
+        header_only_corrupt.extend_from_slice(&4_u32.to_be_bytes());
+        header_only_corrupt.extend_from_slice(&4_u32.to_be_bytes());
+        header_only_corrupt.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3]);
+        let corrupt_data_url = format!(
+            "{PNG_DATA_URL_PREFIX}{}",
+            STANDARD.encode(&header_only_corrupt)
+        );
+
+        let cancel_adapter = FakeSystemActions::default();
+        let cancelled = save_clipboard_image_with(&cancel_adapter, &corrupt_data_url)
+            .expect("cancel must return before full PNG decode");
+        assert_eq!(cancelled, SaveImageResult::cancelled());
+        assert_eq!(cancel_adapter.calls.into_inner(), vec!["dialog"]);
+
+        // 用户选定目标路径后仍执行完整 PNG 解码校验并拒绝损坏正文。
+        let directory = temporary_test_directory("corrupt-after-dialog");
+        let destination = directory.join("broken.png");
+        let confirm_adapter = FakeSystemActions {
+            destination: Some(destination.clone()),
+            ..FakeSystemActions::default()
+        };
+        assert!(save_clipboard_image_with(&confirm_adapter, &corrupt_data_url).is_err());
+        assert!(!destination.exists());
+        assert_eq!(confirm_adapter.calls.into_inner(), vec!["dialog"]);
+        fs::remove_dir(directory).expect("remove isolated test directory");
     }
 }

@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { defineAsyncComponent, ref } from 'vue'
-import { AlignLeft, ArrowLeft, Code2, Copy, ExternalLink, Image as ImageIcon, LayoutList, Link2, QrCode } from 'lucide-vue-next'
+import { computed, defineAsyncComponent, ref } from 'vue'
+import { AlignLeft, ArrowLeft, Code2, Copy, Download, ExternalLink, FolderOpen, Image as ImageIcon, LayoutList, Link2, QrCode } from 'lucide-vue-next'
 import { defaultPasteMode, getClipActions, isClipCopyDisabled, type PasteMode } from '../domain/clipActions'
 import type { CodePreviewLanguage } from '../domain/codeLanguage'
 import { formatRelativeTime, type ClipKind, type LoadedClipboardItem } from '../domain/clipboard'
@@ -8,6 +8,7 @@ import { isSafeExternalUrl } from '../domain/externalLink'
 import type { Locale, MessageKey } from '../i18n'
 
 type Translator = (key: MessageKey, replacements?: Record<string, string | number>) => string
+type PreviewSystemAction = 'open-link' | 'reveal-file' | 'save-image'
 const CodePreview = defineAsyncComponent(() => import('./CodePreview.vue'))
 
 const props = defineProps<{
@@ -24,11 +25,43 @@ const props = defineProps<{
 const emit = defineEmits<{
   close: []
   copy: []
+  systemAction: [action: PreviewSystemAction]
   copyRecognizedText: [text: string, sourceApp: string]
   pasteRecognizedText: [text: string]
   openQrLink: [value: string]
   paste: [mode?: PasteMode]
 }>()
+
+const secondaryAction = computed(() => {
+  if (props.clip.kind === 'link') {
+    return {
+      id: 'open-link' as const,
+      testId: 'preview-open-link',
+      label: props.t('openLink'),
+      icon: ExternalLink,
+      disabled: !isSafeExternalUrl(props.clip.content),
+    }
+  }
+  if (props.clip.kind === 'file') {
+    return {
+      id: 'reveal-file' as const,
+      testId: 'preview-reveal-file',
+      label: props.t('revealFile'),
+      icon: FolderOpen,
+      disabled: !(props.clip.files?.some((file) => file.exists)),
+    }
+  }
+  if (props.clip.kind === 'image') {
+    return {
+      id: 'save-image' as const,
+      testId: 'preview-save-image',
+      label: props.t('saveImage'),
+      icon: Download,
+      disabled: !props.clip.imageUrl,
+    }
+  }
+  return null
+})
 
 function handleCopyButtonSpace(event: KeyboardEvent) {
   if (event.isComposing) event.preventDefault()
@@ -116,6 +149,17 @@ defineExpose({ focusPrimary, primaryButton: () => pasteButton.value })
         <button data-testid="preview-paste-plain" class="secondary-button" type="button" :disabled="pasteInFlight" @click="emit('paste', 'plain')">{{ t('pastePlain') }}</button>
       </template>
       <button v-else ref="pasteButton" data-testid="preview-paste" class="primary-button" type="button" :disabled="pasteInFlight || getClipActions(clip, 'preview')[0]?.disabled" @click="emit('paste')">{{ t('paste') }}</button>
+      <button
+        v-if="secondaryAction"
+        :data-testid="secondaryAction.testId"
+        class="secondary-button"
+        type="button"
+        :disabled="pasteInFlight || secondaryAction.disabled"
+        @click="emit('systemAction', secondaryAction.id)"
+        @keydown.space="handleCopyButtonSpace"
+      >
+        <component :is="secondaryAction.icon" :size="14" />{{ secondaryAction.label }}
+      </button>
       <button data-testid="preview-copy" class="secondary-button" type="button" :disabled="pasteInFlight || isClipCopyDisabled(clip)" @click="emit('copy')" @keydown.space="handleCopyButtonSpace">{{ t('copyContent') }}</button>
     </div>
   </section>

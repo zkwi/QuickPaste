@@ -2,7 +2,7 @@
 
 本文件由 `node scripts/generate-npm-notices.mjs` 根据 `package-lock.json` 和已安装的 production dependency closure 生成。开发依赖不会进入 Vite/Tauri 运行时包，因此不在表内。
 
-锁文件 SHA-256：`D7E908454992E0A4285EEC2139446458E0B595BFA15E9B0FE86F0C6B6CD7DA8C`。
+锁文件 SHA-256：`8E88FD8A805A9E5D8A48AA0FE72F2CA50201E112E7B52F75C15FFA5C682B429B`。
 
 ## 组件清单
 

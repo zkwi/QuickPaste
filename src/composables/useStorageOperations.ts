@@ -14,6 +14,7 @@ import {
   type HistoryExclusiveLease,
   type PreparedRestore,
   type StorageOperation,
+  type StorageStats,
 } from '../platform/history'
 
 type Translator = (key: MessageKey, replacements?: Record<string, string | number>) => string
@@ -45,10 +46,13 @@ export function useStorageOperations(options: UseStorageOperationsOptions) {
   const storageStatusMessage = ref('')
   let storageRefreshGeneration = 0
 
-  async function refreshStorageState(): Promise<boolean> {
+  async function refreshStorageState(initialStats?: StorageStats | null): Promise<boolean> {
     if (!options.nativeRuntime) return false
     const generation = ++storageRefreshGeneration
-    const [health, stats] = await Promise.all([getNativeHistoryHealth(), getNativeStorageStats()])
+    const [health, stats] = await Promise.all([
+      getNativeHistoryHealth(),
+      initialStats !== undefined ? Promise.resolve(initialStats) : getNativeStorageStats(),
+    ])
     if (options.isUnmounted() || generation !== storageRefreshGeneration) return false
     if (health) historyHealth.value = health
     if (stats) storageStats.value = stats

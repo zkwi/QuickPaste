@@ -688,6 +688,17 @@ export function moveSelection(current: number, delta: number, itemCount: number)
   return Math.min(Math.max(safeCurrent + delta, 0), itemCount - 1)
 }
 
+const relativeDateFormatters = new Map<'zh-CN' | 'en-US', Intl.DateTimeFormat>()
+
+function formatShortDate(timestamp: Date, locale: 'zh-CN' | 'en-US'): string {
+  let formatter = relativeDateFormatters.get(locale)
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric' })
+    relativeDateFormatters.set(locale, formatter)
+  }
+  return formatter.format(timestamp)
+}
+
 export function formatRelativeTime(
   value: string,
   now = new Date(),
@@ -708,7 +719,7 @@ export function formatRelativeTime(
     if (hours < 24) return `${hours} ${hours === 1 ? 'hour' : 'hours'} ago`
     if (days === 1) return 'Yesterday'
     if (days < 7) return `${days} days ago`
-    return new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric' }).format(timestamp)
+    return formatShortDate(timestamp, locale)
   }
 
   if (minutes < 1) return '刚刚'
@@ -717,5 +728,5 @@ export function formatRelativeTime(
   if (days === 1) return '昨天'
   if (days < 7) return `${days} 天前`
 
-  return new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric' }).format(timestamp)
+  return formatShortDate(timestamp, locale)
 }

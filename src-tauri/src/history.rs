@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, OpenOptions},
     io::{Cursor, Write},
     path::{Path, PathBuf},
@@ -9,7 +9,11 @@ use std::{
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::{Duration as ChronoDuration, Utc};
-use image::{ImageFormat, ImageReader};
+use image::{
+    codecs::png::{CompressionType as PngCompressionType, FilterType as PngFilterType, PngEncoder},
+    imageops::FilterType as ResizeFilterType,
+    ImageEncoder, ImageFormat, ImageReader,
+};
 use rusqlite::{
     params, params_from_iter, types::Value, Connection, OpenFlags, OptionalExtension, Transaction,
     TransactionBehavior,
@@ -18,11 +22,12 @@ use serde::{ser::SerializeMap, Deserialize, Serialize, Serializer};
 use unicode_normalization::UnicodeNormalization;
 
 const APPLICATION_ID: i64 = 0x5150_5354;
-const SCHEMA_VERSION: i64 = 13;
+const SCHEMA_VERSION: i64 = 14;
 const SHORT_SEARCH_MAX_SCALARS: usize = 512;
 const SHORT_SEARCH_MAX_UNIQUE_TERMS: usize = 768;
 const SOURCE_APP_ICON_DATA_URL_PREFIX: &str = "data:image/png;base64,";
 const SOURCE_APP_ICON_PNG_MAX_BYTES: usize = 32 * 1024;
+const SOURCE_APP_ICON_CACHE_CAPACITY: usize = 256;
 const HISTORY_DATABASE_BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 const HISTORY_CURSOR_MAX_UTF16: usize = 512;
 const HISTORY_TIMESTAMP_MIN_MILLIS: i64 = -62_167_219_200_000;
@@ -44,6 +49,9 @@ const HISTORY_IMAGE_DECODE_MAX_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
 static HISTORY_TEMPORARY_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 const RESTORE_TOKEN_TTL: Duration = Duration::from_secs(15 * 60);
 pub(crate) const HISTORY_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30);
+pub(crate) const STARTUP_BACKGROUND_VERIFY_DELAY: Duration = Duration::from_secs(3);
+const FTS_INCREMENTAL_MERGE_WRITES: i64 = 50;
+const FTS_INCREMENTAL_MERGE_PAGES: i64 = 200;
 const RESTORE_STAGING_PREFIX: &str = ".quickpaste-restore-";
 const RESTORE_STAGING_SUFFIX: &str = ".sqlite3";
 const HISTORY_RECOVERY_NOTICE_FILE: &str = "history-recovery-notice.json";
@@ -600,7 +608,12 @@ fn configure_history_database_connection_typed(
     connection: &rusqlite::Connection,
 ) -> rusqlite::Result<()> {
     connection.busy_timeout(HISTORY_DATABASE_BUSY_TIMEOUT)?;
-    connection.execute_batch("PRAGMA synchronous = NORMAL;")?;
+    // Windows 上避免开启 mmap_size，防止隔离重命名或备份时产生映射文件锁竞争。
+    connection.execute_batch(
+        "PRAGMA synchronous = NORMAL;
+         PRAGMA cache_size = -16384;
+         PRAGMA temp_store = MEMORY;",
+    )?;
     connection.pragma_update(None, "foreign_keys", "ON")
 }
 
@@ -785,6 +798,7 @@ fn initialize_history_schema(
             10 => migrate_to_v11(transaction)?,
             11 => migrate_to_v12(transaction)?,
             12 => migrate_to_v13(transaction)?,
+            13 => migrate_to_v14(transaction)?,
             _ => {
                 return Err(contract_failure(format!(
                     "不支持的历史数据库版本 {version}"
@@ -810,8 +824,7 @@ fn backfill_legacy_data(
         let item = history_item_from_legacy(row).map_err(contract_failure)?;
         let item = normalize_history_item(item).map_err(contract_failure)?;
         validate_history_item(&item).map_err(contract_failure)?;
-        let _ =
-            upsert_history_item(transaction, &item).map_err(HistoryInitializationFailure::from)?;
+        upsert_history_item(transaction, &item).map_err(HistoryInitializationFailure::from)?;
     }
     for (source_app, icon_png) in legacy.source_icons {
         if source_app_icon_png_is_safe(&icon_png) {
@@ -1244,6 +1257,25 @@ fn migrate_to_v13(transaction: &Transaction<'_>) -> Result<(), HistoryInitializa
     Ok(())
 }
 
+fn migrate_to_v14(transaction: &Transaction<'_>) -> Result<(), HistoryInitializationFailure> {
+    transaction.execute_batch(
+        "CREATE INDEX IF NOT EXISTS clip_search_short_terms_clip_id
+           ON clip_search_short_terms(clip_id);
+         CREATE TABLE IF NOT EXISTS history_meta (
+           singleton INTEGER PRIMARY KEY NOT NULL CHECK(singleton = 1),
+           clean_shutdown INTEGER NOT NULL DEFAULT 0 CHECK(clean_shutdown IN (0, 1)),
+           verified_schema_version INTEGER NOT NULL DEFAULT 0
+             CHECK(typeof(verified_schema_version) = 'integer' AND verified_schema_version >= 0),
+           verified_revision INTEGER NOT NULL DEFAULT -1
+             CHECK(typeof(verified_revision) = 'integer' AND verified_revision >= -1)
+         ) WITHOUT ROWID;
+         INSERT OR IGNORE INTO history_meta(
+           singleton, clean_shutdown, verified_schema_version, verified_revision
+         ) VALUES (1, 0, 0, -1);",
+    )?;
+    Ok(())
+}
+
 fn normalize_search_text(value: &str) -> String {
     value
         .nfkc()
@@ -1657,29 +1689,86 @@ fn history_item_from_legacy(row: LegacyRow) -> Result<HistoryItem, String> {
     })
 }
 
+struct PreparedHistoryUpsert {
+    item: HistoryItem,
+    rtf_bytes: Option<Vec<u8>>,
+    image_parts: Option<(String, Vec<u8>)>,
+    thumbnail_png: Option<Vec<u8>>,
+    source_app_icon_png: Option<Vec<u8>>,
+}
+
+fn prepare_history_upsert(raw_item: HistoryItem) -> Result<PreparedHistoryUpsert, String> {
+    let item = normalize_history_item(raw_item)?;
+    validate_history_item(&item)?;
+    if !item.payload_loaded && item.source_app_icon.is_some() {
+        return Err("摘要写入不能携带来源应用图标".into());
+    }
+    if !item.payload_loaded {
+        return Ok(PreparedHistoryUpsert {
+            item,
+            rtf_bytes: None,
+            image_parts: None,
+            thumbnail_png: None,
+            source_app_icon_png: None,
+        });
+    }
+    let rtf_bytes = item
+        .rtf_base64
+        .as_deref()
+        .map(|rtf| {
+            decode_base64_with_limit(rtf, crate::clipboard_formats::MAX_FORMAT_BYTES, "RTF 格式")
+        })
+        .transpose()?;
+    let image_parts = item.image_url.as_deref().map(data_url_parts).transpose()?;
+    // 缩略图在写事务外用 Triangle 滤波预生成，减少 IMMEDIATE 写锁持有时间并在同一事务内落库。
+    let thumbnail_png = match image_parts.as_ref() {
+        Some((mime, png)) if mime == "image/png" => generate_thumbnail_png(png).ok(),
+        _ => None,
+    };
+    let source_app_icon_png = if !item.source_app.is_empty() {
+        item.source_app_icon
+            .as_deref()
+            .and_then(source_app_icon_raw_png_from_data_url)
+    } else {
+        None
+    };
+    Ok(PreparedHistoryUpsert {
+        item,
+        rtf_bytes,
+        image_parts,
+        thumbnail_png,
+        source_app_icon_png,
+    })
+}
+
 pub(crate) fn apply_history_mutation(
     connection: &mut Connection,
     mutation: HistoryMutation,
 ) -> Result<HistoryMutationResult, String> {
     initialize_history_database(connection)?;
+    let delete_ids = mutation.delete_ids.into_iter().collect::<BTreeSet<_>>();
+    let mut prepared_upserts = Vec::with_capacity(mutation.upserts.len());
+    for raw_item in mutation.upserts {
+        let prepared = prepare_history_upsert(raw_item)?;
+        if delete_ids.contains(&prepared.item.id) {
+            return Err("同一记录不能同时删除和更新".into());
+        }
+        prepared_upserts.push(prepared);
+    }
+
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|error| error.to_string())?;
-    let result = apply_history_mutation_in_transaction(&transaction, mutation);
+    let result = apply_history_mutation_in_transaction(
+        &transaction,
+        prepared_upserts,
+        delete_ids,
+        &mutation.policy,
+    );
 
     match result {
-        Ok((result, pending_thumbnails)) => {
+        Ok(result) => {
             transaction.commit().map_err(|error| error.to_string())?;
-            for (clip_id, thumbnail_png) in pending_thumbnails {
-                let _ = connection.execute(
-                    "INSERT INTO clip_thumbnails(clip_id, thumbnail_png)
-                     SELECT ?1, ?2 WHERE EXISTS(
-                       SELECT 1 FROM clips WHERE id = ?1 AND kind = 'image'
-                     )
-                     ON CONFLICT(clip_id) DO UPDATE SET thumbnail_png = excluded.thumbnail_png",
-                    params![clip_id, thumbnail_png],
-                );
-            }
             Ok(result)
         }
         Err(error) => {
@@ -1691,43 +1780,40 @@ pub(crate) fn apply_history_mutation(
 
 fn apply_history_mutation_in_transaction(
     transaction: &Transaction<'_>,
-    mutation: HistoryMutation,
-) -> Result<(HistoryMutationResult, BTreeMap<String, Vec<u8>>), String> {
-    let delete_ids = mutation.delete_ids.into_iter().collect::<BTreeSet<_>>();
-    let mut upserts = Vec::with_capacity(mutation.upserts.len());
-    for raw_item in mutation.upserts {
-        let item = normalize_history_item(raw_item)?;
-        validate_history_item(&item)?;
-        if !item.payload_loaded && item.source_app_icon.is_some() {
-            return Err("摘要写入不能携带来源应用图标".into());
-        }
-        if delete_ids.contains(&item.id) {
-            return Err("同一记录不能同时删除和更新".into());
-        }
-        if !item.payload_loaded && !clip_exists(transaction, &item.id)? {
+    prepared_upserts: Vec<PreparedHistoryUpsert>,
+    delete_ids: BTreeSet<String>,
+    policy: &CapacityPolicy,
+) -> Result<HistoryMutationResult, String> {
+    let previous_max_image_bytes = history_policy(transaction)?.max_image_bytes;
+    for prepared in &prepared_upserts {
+        if !prepared.item.payload_loaded && !clip_exists(transaction, &prepared.item.id)? {
             return Err("摘要记录不能创建新的剪贴板正文".into());
         }
-        upserts.push(item);
     }
 
     let mut source_icons = BTreeMap::new();
     let mut duplicate_image_ids = BTreeSet::new();
-    let mut pending_thumbnails = BTreeMap::new();
-    for mut item in upserts {
-        if item.payload_loaded && item.kind == "image" {
-            if let Some(image_hash) = item.image_hash.as_deref() {
-                let same_image = same_image_state(transaction, &item.id, image_hash)?;
-                item.pinned |= same_image.pinned;
-                if item.collection_id.is_none() {
-                    item.collection_id = same_image.collection_id;
+    let mut upserts_touched_image = false;
+    for mut prepared in prepared_upserts {
+        if prepared.item.kind == "image"
+            || (prepared.item.payload_loaded && prepared.image_parts.is_some())
+        {
+            upserts_touched_image = true;
+        }
+        if prepared.item.payload_loaded && prepared.item.kind == "image" {
+            if let Some(image_hash) = prepared.item.image_hash.as_deref() {
+                let same_image = same_image_state(transaction, &prepared.item.id, image_hash)?;
+                prepared.item.pinned |= same_image.pinned;
+                if prepared.item.collection_id.is_none() {
+                    prepared.item.collection_id = same_image.collection_id;
                 }
-                if item.ocr_status.as_deref() == Some("pending") {
+                if prepared.item.ocr_status.as_deref() == Some("pending") {
                     if let Some((status, text)) = same_image.terminal_ocr {
-                        item.ocr_status = Some(status);
-                        item.ocr_text = text;
+                        prepared.item.ocr_status = Some(status);
+                        prepared.item.ocr_text = text;
                     }
                 }
-                validate_history_item(&item)?;
+                validate_history_item(&prepared.item)?;
                 for duplicate_id in same_image.duplicate_ids {
                     let deleted = transaction
                         .execute("DELETE FROM clips WHERE id = ?1", [&duplicate_id])
@@ -1738,47 +1824,52 @@ fn apply_history_mutation_in_transaction(
                 }
             }
         }
-        if item.payload_loaded {
-            if let (Some(icon), false) = (&item.source_app_icon, item.source_app.is_empty()) {
-                if let Some(icon_png) = source_app_icon_png_from_data_url(icon) {
-                    source_icons
-                        .entry(item.source_app.clone())
-                        .or_insert(icon_png);
-                }
-            }
+        if let Some(icon_png) = prepared.source_app_icon_png.take() {
+            source_icons
+                .entry(prepared.item.source_app.clone())
+                .or_insert(icon_png);
         }
-        if item.payload_loaded {
-            pending_thumbnails.remove(&item.id);
-        }
-        if let Some(thumbnail_png) =
-            upsert_history_item(transaction, &item).map_err(|error| error.to_string())?
-        {
-            pending_thumbnails.insert(item.id.clone(), thumbnail_png);
-        }
+        upsert_prepared_history_item(transaction, &prepared).map_err(|error| error.to_string())?;
     }
     for id in delete_ids {
         transaction
             .execute("DELETE FROM clips WHERE id = ?1", [id])
             .map_err(|error| error.to_string())?;
     }
-    for (source_app, icon_png) in source_icons {
-        transaction
-            .execute(
+    if !source_icons.is_empty() {
+        let mut existing_icon_statement = transaction
+            .prepare_cached("SELECT icon_png FROM source_app_icons WHERE source_app = ?1")
+            .map_err(|error| error.to_string())?;
+        let mut upsert_icon_statement = transaction
+            .prepare_cached(
                 "INSERT INTO source_app_icons(source_app, icon_png) VALUES (?1, ?2)
                  ON CONFLICT(source_app) DO UPDATE SET icon_png = excluded.icon_png",
-                params![source_app, icon_png],
             )
             .map_err(|error| error.to_string())?;
+        for (source_app, icon_png) in source_icons {
+            let existing = existing_icon_statement
+                .query_row([&source_app], |row| row.get::<_, Vec<u8>>(0))
+                .optional()
+                .map_err(|error| error.to_string())?;
+            if existing.as_deref() == Some(icon_png.as_slice()) {
+                continue;
+            }
+            if !source_app_icon_png_is_safe(&icon_png) {
+                continue;
+            }
+            upsert_icon_statement
+                .execute(params![source_app, icon_png])
+                .map_err(|error| error.to_string())?;
+        }
     }
 
-    write_history_settings(transaction, &mutation.policy)?;
-    let mut result = prune_capacity(transaction, &mutation.policy)?;
+    write_history_settings(transaction, policy)?;
+    let check_image_budget =
+        policy.max_image_bytes < previous_max_image_bytes || upserts_touched_image;
+    let mut result = prune_capacity_with_options(transaction, policy, check_image_budget)?;
     duplicate_image_ids.extend(result.pruned_ids);
-    for id in &duplicate_image_ids {
-        pending_thumbnails.remove(id);
-    }
     result.pruned_ids = duplicate_image_ids.into_iter().collect();
-    Ok((result, pending_thumbnails))
+    Ok(result)
 }
 
 #[derive(Default)]
@@ -2366,7 +2457,7 @@ pub(crate) fn save_history_snippet(
             files: Vec::new(),
         };
         validate_history_item(&item)?;
-        let _ = upsert_history_item(&transaction, &item).map_err(|error| error.to_string())?;
+        upsert_history_item(&transaction, &item).map_err(|error| error.to_string())?;
         advance_history_revision(&transaction)?;
         Ok(item)
     })();
@@ -2598,16 +2689,53 @@ fn validate_history_item(item: &HistoryItem) -> Result<(), String> {
 fn upsert_history_item(
     transaction: &Transaction<'_>,
     item: &HistoryItem,
-) -> Result<Option<Vec<u8>>, HistoryWriteFailure> {
+) -> Result<(), HistoryWriteFailure> {
+    if !item.payload_loaded {
+        return update_history_summary_metadata(transaction, item);
+    }
+    let rtf_bytes = item
+        .rtf_base64
+        .as_deref()
+        .map(|rtf| {
+            decode_base64_with_limit(rtf, crate::clipboard_formats::MAX_FORMAT_BYTES, "RTF 格式")
+        })
+        .transpose()
+        .map_err(write_contract_failure)?;
+    let image_parts = item
+        .image_url
+        .as_deref()
+        .map(data_url_parts)
+        .transpose()
+        .map_err(write_contract_failure)?;
+    let thumbnail_png = match image_parts.as_ref() {
+        Some((mime, png)) if mime == "image/png" => generate_thumbnail_png(png).ok(),
+        _ => None,
+    };
+    let prepared = PreparedHistoryUpsert {
+        item: item.clone(),
+        rtf_bytes,
+        image_parts,
+        thumbnail_png,
+        source_app_icon_png: None,
+    };
+    upsert_prepared_history_item(transaction, &prepared)
+}
+
+fn upsert_prepared_history_item(
+    transaction: &Transaction<'_>,
+    prepared: &PreparedHistoryUpsert,
+) -> Result<(), HistoryWriteFailure> {
+    let item = &prepared.item;
     if !history_id_is_cursor_safe(&item.id) {
         return Err(write_contract_failure("剪贴板记录 id 无效"));
     }
     if !item.payload_loaded {
         update_history_summary_metadata(transaction, item)?;
-        return Ok(None);
+        return Ok(());
     }
     let formats = canonical_formats(item).map_err(write_contract_failure)?;
-    let logical_bytes = logical_bytes(item).map_err(write_contract_failure)?;
+    let logical_bytes =
+        logical_bytes_with_rtf_len(item, prepared.rtf_bytes.as_deref().map_or(0, <[u8]>::len));
     let search_terms = serde_json::to_string(&item.search_terms)
         .map_err(|error| write_contract_failure(format!("无法序列化搜索词: {error}")))?;
     let omitted_formats = serde_json::to_string(&item.omitted_formats)
@@ -2662,46 +2790,41 @@ fn upsert_history_item(
     transaction.execute("DELETE FROM clip_formats WHERE clip_id = ?1", [&item.id])?;
     transaction.execute("DELETE FROM clip_files WHERE clip_id = ?1", [&item.id])?;
 
-    let mut pending_thumbnail = None;
     for format in formats {
         match format.as_str() {
             "text" => {
                 insert_format(transaction, &item.id, "text", Some("text/plain"), None)?;
             }
             "html" => {
-                let data = item.html.as_ref().map(|html| html.as_bytes().to_vec());
+                let data = item.html.as_ref().map(|html| html.as_bytes());
                 insert_format(transaction, &item.id, "html", Some("text/html"), data)?;
             }
             "rtf" => {
-                let data = item
-                    .rtf_base64
-                    .as_deref()
-                    .map(|rtf| {
-                        decode_base64_with_limit(
-                            rtf,
-                            crate::clipboard_formats::MAX_FORMAT_BYTES,
-                            "RTF 格式",
-                        )
-                        .map_err(write_contract_failure)
-                    })
-                    .transpose()?;
-                insert_format(transaction, &item.id, "rtf", Some("application/rtf"), data)?;
+                insert_format(
+                    transaction,
+                    &item.id,
+                    "rtf",
+                    Some("application/rtf"),
+                    prepared.rtf_bytes.as_deref(),
+                )?;
             }
             "image" => {
-                let image = item
-                    .image_url
-                    .as_deref()
-                    .map(data_url_parts)
-                    .transpose()
-                    .map_err(write_contract_failure)?;
-                let (mime, data) = image
-                    .map(|(mime, data)| (Some(mime), Some(data)))
+                let (mime, data) = prepared
+                    .image_parts
+                    .as_ref()
+                    .map(|(mime, data)| (Some(mime.as_str()), Some(data.as_slice())))
                     .unwrap_or((None, None));
-                pending_thumbnail = match (mime.as_deref(), data.as_deref()) {
-                    (Some("image/png"), Some(png)) => generate_thumbnail_png(png).ok(),
-                    _ => None,
-                };
-                insert_format(transaction, &item.id, "image", mime.as_deref(), data)?;
+                insert_format(transaction, &item.id, "image", mime, data)?;
+                if item.kind == "image" {
+                    if let Some(thumbnail_png) = prepared.thumbnail_png.as_deref() {
+                        // 缩略图缓存为尽力写入：失败时不回滚图片主记录，且旧缩略图已清除。
+                        let _ = transaction.execute(
+                            "INSERT INTO clip_thumbnails(clip_id, thumbnail_png) VALUES (?1, ?2)
+                             ON CONFLICT(clip_id) DO UPDATE SET thumbnail_png = excluded.thumbnail_png",
+                            params![item.id, thumbnail_png],
+                        );
+                    }
+                }
             }
             _ => {
                 return Err(write_contract_failure(format!(
@@ -2716,35 +2839,41 @@ fn upsert_history_item(
             .map(i64::try_from)
             .transpose()
             .map_err(|_| write_contract_failure("文件大小超出 SQLite 整数范围"))?;
-        transaction
-            .execute(
-                "INSERT INTO clip_files(
+        transaction.execute(
+            "INSERT INTO clip_files(
                     clip_id, ordinal, path, name, extension, size, modified_at, directory, exists_at_capture
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    item.id,
-                    ordinal as i64,
-                    file.path,
-                    file.name,
-                    file.extension,
-                    size,
-                    file.modified_at,
-                    file.directory as i64,
-                    file.exists as i64,
-                ],
-            )
-            ?;
+            params![
+                item.id,
+                ordinal as i64,
+                file.path,
+                file.name,
+                file.extension,
+                size,
+                file.modified_at,
+                file.directory as i64,
+                file.exists as i64,
+            ],
+        )?;
     }
     write_item_search_projection(transaction, item)?;
-    Ok(pending_thumbnail)
+    Ok(())
 }
 
 fn update_history_summary_metadata(
     transaction: &Transaction<'_>,
     item: &HistoryItem,
 ) -> Result<(), HistoryWriteFailure> {
-    let updated = transaction.execute(
-        "UPDATE clips SET
+    let previous_title: Option<String> = transaction
+        .prepare_cached("SELECT title FROM clips WHERE id = ?1")?
+        .query_row([&item.id], |row| row.get(0))
+        .optional()?;
+    let Some(previous_title) = previous_title else {
+        return Err(write_contract_failure("摘要记录不能创建新的剪贴板正文"));
+    };
+    let updated = transaction
+        .prepare_cached(
+            "UPDATE clips SET
                 title = ?2,
                 copied_at = ?3,
                 updated_at = COALESCE(NULLIF(?4, ''), updated_at),
@@ -2753,7 +2882,8 @@ fn update_history_summary_metadata(
                 collection_id = ?7,
                 color = ?8
              WHERE id = ?1",
-        params![
+        )?
+        .execute(params![
             item.id,
             item.title,
             item.copied_at,
@@ -2762,12 +2892,15 @@ fn update_history_summary_metadata(
             item.permanent as i64,
             item.collection_id,
             item.color,
-        ],
-    )?;
+        ])?;
     if updated == 0 {
         return Err(write_contract_failure("摘要记录不能创建新的剪贴板正文"));
     }
-    refresh_search_projection(transaction, &item.id)
+    // 摘要字段中仅 title 进入搜索投影；置顶、移动集合等元数据变更无需重建 FTS 与短词索引。
+    if previous_title != item.title {
+        refresh_search_projection(transaction, &item.id)?;
+    }
+    Ok(())
 }
 
 fn insert_format(
@@ -2775,7 +2908,7 @@ fn insert_format(
     clip_id: &str,
     format: &str,
     mime: Option<&str>,
-    data: Option<Vec<u8>>,
+    data: Option<&[u8]>,
 ) -> Result<(), HistoryWriteFailure> {
     transaction
         .execute(
@@ -2820,16 +2953,7 @@ fn canonical_formats(item: &HistoryItem) -> Result<BTreeSet<String>, String> {
     Ok(formats)
 }
 
-fn logical_bytes(item: &HistoryItem) -> Result<i64, String> {
-    let rtf_bytes = item
-        .rtf_base64
-        .as_deref()
-        .map(|rtf| {
-            decode_base64_with_limit(rtf, crate::clipboard_formats::MAX_FORMAT_BYTES, "RTF 格式")
-                .map(|bytes| bytes.len())
-        })
-        .transpose()?
-        .unwrap_or(0);
+fn logical_bytes_with_rtf_len(item: &HistoryItem, rtf_bytes: usize) -> i64 {
     let bytes = item.content.len()
         + item.html.as_deref().map_or(0, str::len)
         + rtf_bytes
@@ -2843,7 +2967,20 @@ fn logical_bytes(item: &HistoryItem) -> Result<i64, String> {
                     + file.modified_at.as_deref().map_or(0, str::len)
             })
             .sum::<usize>();
-    Ok(i64::try_from(bytes).unwrap_or(i64::MAX))
+    i64::try_from(bytes).unwrap_or(i64::MAX)
+}
+
+fn logical_bytes(item: &HistoryItem) -> Result<i64, String> {
+    let rtf_bytes = item
+        .rtf_base64
+        .as_deref()
+        .map(|rtf| {
+            decode_base64_with_limit(rtf, crate::clipboard_formats::MAX_FORMAT_BYTES, "RTF 格式")
+                .map(|bytes| bytes.len())
+        })
+        .transpose()?
+        .unwrap_or(0);
+    Ok(logical_bytes_with_rtf_len(item, rtf_bytes))
 }
 
 fn decode_base64_with_limit(
@@ -2881,27 +3018,32 @@ fn data_url_parts(value: &str) -> Result<(String, Vec<u8>), String> {
     data_url_parts_with_limit(value, HISTORY_IMAGE_BLOB_MAX_BYTES)
 }
 
-fn source_app_icon_png_from_data_url(value: &str) -> Option<Vec<u8>> {
+fn source_app_icon_png_header_is_safe(bytes: &[u8]) -> bool {
+    const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    const PNG_IEND_CHUNK: &[u8; 12] = b"\x00\x00\x00\x00IEND\xaeB\x60\x82";
+
+    bytes.len() <= SOURCE_APP_ICON_PNG_MAX_BYTES
+        && bytes.len() >= 33 + PNG_IEND_CHUNK.len()
+        && &bytes[..8] == PNG_SIGNATURE
+        && u32::from_be_bytes(bytes[8..12].try_into().unwrap_or_default()) == 13
+        && &bytes[12..16] == b"IHDR"
+        && u32::from_be_bytes(bytes[16..20].try_into().unwrap_or_default()) == 64
+        && u32::from_be_bytes(bytes[20..24].try_into().unwrap_or_default()) == 64
+        && bytes.ends_with(PNG_IEND_CHUNK)
+}
+
+fn source_app_icon_raw_png_from_data_url(value: &str) -> Option<Vec<u8>> {
     let encoded = value.strip_prefix(SOURCE_APP_ICON_DATA_URL_PREFIX)?;
     let max_base64 = SOURCE_APP_ICON_PNG_MAX_BYTES.div_ceil(3) * 4;
     if encoded.is_empty() || encoded.len() > max_base64 {
         return None;
     }
     let bytes = STANDARD.decode(encoded).ok()?;
-    source_app_icon_png_is_safe(&bytes).then_some(bytes)
+    source_app_icon_png_header_is_safe(&bytes).then_some(bytes)
 }
 
 fn source_app_icon_png_is_safe(bytes: &[u8]) -> bool {
-    const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
-
-    if bytes.len() > SOURCE_APP_ICON_PNG_MAX_BYTES
-        || bytes.len() < 24
-        || &bytes[..8] != PNG_SIGNATURE
-        || u32::from_be_bytes(bytes[8..12].try_into().unwrap_or_default()) != 13
-        || &bytes[12..16] != b"IHDR"
-        || u32::from_be_bytes(bytes[16..20].try_into().unwrap_or_default()) != 64
-        || u32::from_be_bytes(bytes[20..24].try_into().unwrap_or_default()) != 64
-    {
+    if !source_app_icon_png_header_is_safe(bytes) {
         return false;
     }
 
@@ -2914,9 +3056,10 @@ fn retention_cutoff(now: chrono::DateTime<Utc>, days: i64) -> String {
     (now - ChronoDuration::days(days)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
-fn prune_capacity(
+fn prune_capacity_with_options(
     transaction: &Transaction<'_>,
     policy: &CapacityPolicy,
+    check_image_budget: bool,
 ) -> Result<HistoryMutationResult, String> {
     let mut pruned_ids = BTreeSet::new();
     if let Some(days) = policy.retention_days {
@@ -2940,41 +3083,43 @@ fn prune_capacity(
         delete_capacity_candidates(transaction, ids, &mut pruned_ids)?;
     }
 
-    let mut image_bytes: u64 = transaction
-        .query_row(
-            "SELECT COALESCE(SUM(length(data)), 0) FROM clip_formats WHERE format = 'image'",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|error| error.to_string())?;
-    if image_bytes > policy.max_image_bytes {
-        let mut statement = transaction
-            .prepare(
-                "SELECT clips.id, COALESCE(length(clip_formats.data), 0)
-                 FROM clips
-                 JOIN clip_formats ON clip_formats.clip_id = clips.id
-                 WHERE clips.pinned = 0 AND clips.permanent = 0 AND clip_formats.format = 'image'
-                 ORDER BY clips.copied_at ASC, clips.id ASC",
+    if check_image_budget {
+        let mut image_bytes: u64 = transaction
+            .query_row(
+                "SELECT COALESCE(SUM(length(data)), 0) FROM clip_formats WHERE format = 'image'",
+                [],
+                |row| row.get(0),
             )
             .map_err(|error| error.to_string())?;
-        let candidates = statement
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
-            })
-            .map_err(|error| error.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| error.to_string())?;
-        drop(statement);
-        for (id, bytes) in candidates {
-            if image_bytes <= policy.max_image_bytes {
-                break;
-            }
-            let deleted = transaction
-                .execute("DELETE FROM clips WHERE id = ?1", [&id])
+        if image_bytes > policy.max_image_bytes {
+            let mut statement = transaction
+                .prepare(
+                    "SELECT clips.id, COALESCE(length(clip_formats.data), 0)
+                     FROM clips
+                     JOIN clip_formats ON clip_formats.clip_id = clips.id
+                     WHERE clips.pinned = 0 AND clips.permanent = 0 AND clip_formats.format = 'image'
+                     ORDER BY clips.copied_at ASC, clips.id ASC",
+                )
                 .map_err(|error| error.to_string())?;
-            if deleted > 0 {
-                pruned_ids.insert(id);
-                image_bytes = image_bytes.saturating_sub(bytes);
+            let candidates = statement
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
+                })
+                .map_err(|error| error.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| error.to_string())?;
+            drop(statement);
+            for (id, bytes) in candidates {
+                if image_bytes <= policy.max_image_bytes {
+                    break;
+                }
+                let deleted = transaction
+                    .execute("DELETE FROM clips WHERE id = ?1", [&id])
+                    .map_err(|error| error.to_string())?;
+                if deleted > 0 {
+                    pruned_ids.insert(id);
+                    image_bytes = image_bytes.saturating_sub(bytes);
+                }
             }
         }
     }
@@ -3128,8 +3273,42 @@ fn decode_png_with_limits(
         .map_err(|_| "无法解码历史图片缩略图".to_owned())
 }
 
+fn thumbnail_png_header_is_safe(png: &[u8]) -> bool {
+    const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    const PNG_IEND_CHUNK: &[u8; 12] = b"\x00\x00\x00\x00IEND\xaeB\x60\x82";
+
+    if png.len() < 33 + PNG_IEND_CHUNK.len()
+        || png.len() > HISTORY_THUMBNAIL_PNG_MAX_BYTES
+        || &png[..8] != PNG_SIGNATURE
+        || u32::from_be_bytes(png[8..12].try_into().unwrap_or_default()) != 13
+        || &png[12..16] != b"IHDR"
+        || !png.ends_with(PNG_IEND_CHUNK)
+    {
+        return false;
+    }
+    let width = u32::from_be_bytes(png[16..20].try_into().unwrap_or_default());
+    let height = u32::from_be_bytes(png[20..24].try_into().unwrap_or_default());
+    let bit_depth = png[24];
+    let color_type = png[25];
+    let compression = png[26];
+    let filter = png[27];
+    let interlace = png[28];
+    let valid_color_and_depth = match color_type {
+        0 => matches!(bit_depth, 1 | 2 | 4 | 8 | 16),
+        2 | 4 | 6 => matches!(bit_depth, 8 | 16),
+        3 => matches!(bit_depth, 1 | 2 | 4 | 8),
+        _ => false,
+    };
+    (1..=HISTORY_THUMBNAIL_MAX_DIMENSION).contains(&width)
+        && (1..=HISTORY_THUMBNAIL_MAX_DIMENSION).contains(&height)
+        && valid_color_and_depth
+        && compression == 0
+        && filter == 0
+        && matches!(interlace, 0 | 1)
+}
+
 fn thumbnail_png_is_safe(png: &[u8]) -> bool {
-    if png.is_empty() || png.len() > HISTORY_THUMBNAIL_PNG_MAX_BYTES {
+    if !thumbnail_png_header_is_safe(png) {
         return false;
     }
     decode_png_with_limits(
@@ -3154,51 +3333,58 @@ fn generate_thumbnail_png(png: &[u8]) -> Result<Vec<u8>, String> {
         HISTORY_IMAGE_MAX_DIMENSION,
         HISTORY_IMAGE_DECODE_MAX_ALLOC_BYTES,
     )?;
-    let thumbnail = image.thumbnail(
-        HISTORY_THUMBNAIL_MAX_DIMENSION,
-        HISTORY_THUMBNAIL_MAX_DIMENSION,
-    );
-    let mut output = Cursor::new(Vec::new());
-    thumbnail
-        .write_to(&mut output, ImageFormat::Png)
-        .map_err(|_| "无法生成历史图片缩略图".to_owned())?;
-    let thumbnail_png = output.into_inner();
-    if !thumbnail_png_is_safe(&thumbnail_png) {
+    let thumbnail = if image.width() > HISTORY_THUMBNAIL_MAX_DIMENSION
+        || image.height() > HISTORY_THUMBNAIL_MAX_DIMENSION
+    {
+        image.resize(
+            HISTORY_THUMBNAIL_MAX_DIMENSION,
+            HISTORY_THUMBNAIL_MAX_DIMENSION,
+            ResizeFilterType::Triangle,
+        )
+    } else {
+        image
+    };
+    let rgba = thumbnail.to_rgba8();
+    let mut thumbnail_png = Vec::new();
+    PngEncoder::new_with_quality(
+        &mut thumbnail_png,
+        PngCompressionType::Fast,
+        PngFilterType::Sub,
+    )
+    .write_image(
+        rgba.as_raw(),
+        rgba.width(),
+        rgba.height(),
+        image::ExtendedColorType::Rgba8,
+    )
+    .map_err(|_| "无法生成历史图片缩略图".to_owned())?;
+    if !thumbnail_png_header_is_safe(&thumbnail_png) {
         return Err("生成的历史图片缩略图超过安全边界".to_owned());
     }
     Ok(thumbnail_png)
 }
 
 fn cached_thumbnail_png(connection: &Connection, id: &str) -> Result<Option<Vec<u8>>, String> {
-    let metadata = connection
-        .query_row(
-            "SELECT typeof(clip_thumbnails.thumbnail_png),
-                    length(clip_thumbnails.thumbnail_png)
+    let png = connection
+        .prepare_cached(
+            "SELECT CASE
+                      WHEN typeof(clip_thumbnails.thumbnail_png) = 'blob'
+                       AND length(clip_thumbnails.thumbnail_png) BETWEEN 1 AND ?2
+                      THEN clip_thumbnails.thumbnail_png
+                      ELSE NULL
+                    END
              FROM clips
              JOIN clip_thumbnails ON clip_thumbnails.clip_id = clips.id
              WHERE clips.id = ?1 AND clips.kind = 'image'",
-            [id],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?)),
         )
+        .map_err(|error| error.to_string())?
+        .query_row(params![id, HISTORY_THUMBNAIL_PNG_MAX_BYTES as i64], |row| {
+            row.get::<_, Option<Vec<u8>>>(0)
+        })
         .optional()
-        .map_err(|error| error.to_string())?;
-    let Some((storage_class, Some(length))) = metadata else {
-        return Ok(None);
-    };
-    if storage_class != "blob" || !(1..=HISTORY_THUMBNAIL_PNG_MAX_BYTES as i64).contains(&length) {
-        return Ok(None);
-    }
-    let png = connection
-        .query_row(
-            "SELECT thumbnail_png FROM clip_thumbnails WHERE clip_id = ?1",
-            [id],
-            |row| row.get::<_, Vec<u8>>(0),
-        )
-        .optional()
-        .map_err(|error| error.to_string())?;
-    Ok(png.filter(|png| {
-        usize::try_from(length).ok() == Some(png.len()) && thumbnail_png_is_safe(png)
-    }))
+        .map_err(|error| error.to_string())?
+        .flatten();
+    Ok(png.filter(|png| thumbnail_png_header_is_safe(png)))
 }
 
 pub(crate) fn get_clip_thumbnail(
@@ -3484,18 +3670,100 @@ fn history_item_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryIte
     })
 }
 
-fn summary_history_item_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryItem> {
-    let mut item = history_item_from_row(row)?;
-    let source_app_icon = row.get::<_, Option<Vec<u8>>>(17)?;
-    item.source_app_icon = source_app_icon
-        .filter(|icon_png| source_app_icon_png_is_safe(icon_png))
-        .map(|icon_png| {
-            format!(
-                "{SOURCE_APP_ICON_DATA_URL_PREFIX}{}",
-                STANDARD.encode(icon_png)
-            )
-        });
-    Ok(item)
+#[derive(Debug, Default)]
+pub(crate) struct SourceAppIconCache {
+    entries: HashMap<String, Option<String>>,
+}
+
+impl SourceAppIconCache {
+    fn get(&self, source_app: &str) -> Option<&Option<String>> {
+        self.entries.get(source_app)
+    }
+
+    fn insert(&mut self, source_app: String, data_url: Option<String>) {
+        if !self.entries.contains_key(&source_app)
+            && self.entries.len() >= SOURCE_APP_ICON_CACHE_CAPACITY
+        {
+            self.entries.clear();
+        }
+        self.entries.insert(source_app, data_url);
+    }
+
+    fn invalidate(&mut self, source_app: &str) {
+        self.entries.remove(source_app);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+fn encode_safe_source_app_icon(icon_png: &[u8]) -> Option<String> {
+    source_app_icon_png_is_safe(icon_png).then(|| {
+        format!(
+            "{SOURCE_APP_ICON_DATA_URL_PREFIX}{}",
+            STANDARD.encode(icon_png)
+        )
+    })
+}
+
+fn attach_source_app_icons_batch(
+    connection: &Connection,
+    items: &mut [HistoryItem],
+    cache: &mut SourceAppIconCache,
+) -> Result<(), String> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let mut missing = Vec::new();
+    let mut missing_set = BTreeSet::new();
+    // 首轮直接回填已命中缓存的图标，避免后续 cache 扩容清表抹掉当页已命中条目。
+    for item in items.iter_mut() {
+        if item.source_app.is_empty() {
+            item.source_app_icon = None;
+        } else if let Some(cached) = cache.get(&item.source_app) {
+            item.source_app_icon = cached.clone();
+        } else {
+            item.source_app_icon = None;
+            if missing_set.insert(item.source_app.clone()) {
+                missing.push(item.source_app.clone());
+            }
+        }
+    }
+    if !missing.is_empty() {
+        let placeholders = sql_placeholders(missing.len());
+        let parameters = missing.iter().cloned().map(Value::Text).collect::<Vec<_>>();
+        let mut statement = connection
+            .prepare(&format!(
+                "SELECT source_app, icon_png FROM source_app_icons
+                 WHERE source_app IN ({placeholders})"
+            ))
+            .map_err(|error| error.to_string())?;
+        let fetched = statement
+            .query_map(params_from_iter(parameters.iter()), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .map_err(|error| error.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?;
+        drop(statement);
+
+        let mut fetched_map = HashMap::with_capacity(fetched.len());
+        for (source_app, icon_png) in fetched {
+            fetched_map.insert(source_app, encode_safe_source_app_icon(&icon_png));
+        }
+        // 先用本次查库结果回填当前页，再写入缓存，即使跨 256 容量清表也不丢当页图标。
+        for item in items.iter_mut() {
+            if missing_set.contains(item.source_app.as_str()) {
+                item.source_app_icon = fetched_map.get(&item.source_app).cloned().flatten();
+            }
+        }
+        for source_app in missing {
+            let encoded = fetched_map.remove(&source_app).flatten();
+            cache.insert(source_app, encoded);
+        }
+    }
+    Ok(())
 }
 
 fn stored_omitted_formats(
@@ -4034,7 +4302,9 @@ where
             Vec::new()
         } else {
             let policy = history_policy(&transaction)?;
-            prune_capacity(&transaction, &policy)?.pruned_ids
+            let check_image_budget =
+                matches!(action, BatchAction::SetPinned { pinned: false }) && changed_rows > 0;
+            prune_capacity_with_options(&transaction, &policy, check_image_budget)?.pruned_ids
         };
         if changed_rows > 0 || !pruned_ids.is_empty() {
             advance_history_revision(&transaction)?;
@@ -4058,12 +4328,17 @@ where
     }
 }
 
-const HISTORY_SUMMARY_COLUMNS: &str =
+const HISTORY_SUMMARY_COLUMNS_WITHOUT_OCR: &str =
+    "clips.id, clips.kind, clips.title, substr(clips.plain_text, 1, 512),
+     clips.source_app, clips.copied_at, clips.updated_at, clips.pinned,
+     clips.permanent, clips.collection_id, '[]', NULL, clips.ocr_status,
+     clips.image_hash, clips.color, clips.dimensions, clips.omitted_formats";
+
+const HISTORY_SUMMARY_COLUMNS_WITH_OCR: &str =
     "clips.id, clips.kind, clips.title, substr(clips.plain_text, 1, 512),
      clips.source_app, clips.copied_at, clips.updated_at, clips.pinned,
      clips.permanent, clips.collection_id, '[]', clips.ocr_text, clips.ocr_status,
-     clips.image_hash, clips.color, clips.dimensions, clips.omitted_formats,
-     source_app_icons.icon_png";
+     clips.image_hash, clips.color, clips.dimensions, clips.omitted_formats";
 
 fn history_match_source(query_text: &str, item: &HistoryItem) -> HistoryMatchSource {
     let terms = query_text
@@ -4097,9 +4372,19 @@ pub(crate) fn query_history(
     connection: &Connection,
     query: HistoryQuery,
 ) -> Result<HistoryPage, String> {
-    query_history_with_after_count_hook(connection, query, || {})
+    let mut icon_cache = SourceAppIconCache::default();
+    query_history_with_icon_cache(connection, query, &mut icon_cache)
 }
 
+pub(crate) fn query_history_with_icon_cache(
+    connection: &Connection,
+    query: HistoryQuery,
+    icon_cache: &mut SourceAppIconCache,
+) -> Result<HistoryPage, String> {
+    query_history_with_icon_cache_and_after_count_hook(connection, query, icon_cache, || {})
+}
+
+#[cfg(test)]
 fn query_history_with_after_count_hook<F>(
     connection: &Connection,
     query: HistoryQuery,
@@ -4108,16 +4393,43 @@ fn query_history_with_after_count_hook<F>(
 where
     F: FnOnce(),
 {
+    let mut icon_cache = SourceAppIconCache::default();
+    query_history_with_icon_cache_and_after_count_hook(
+        connection,
+        query,
+        &mut icon_cache,
+        after_count,
+    )
+}
+
+fn query_history_with_icon_cache_and_after_count_hook<F>(
+    connection: &Connection,
+    query: HistoryQuery,
+    icon_cache: &mut SourceAppIconCache,
+    after_count: F,
+) -> Result<HistoryPage, String>
+where
+    F: FnOnce(),
+{
     let transaction = Transaction::new_unchecked(connection, TransactionBehavior::Deferred)
         .map_err(|error| error.to_string())?;
-    let page = query_history_in_snapshot(&transaction, query, after_count)?;
+    let page = query_history_in_snapshot(&transaction, query, icon_cache, after_count)?;
     transaction.commit().map_err(|error| error.to_string())?;
     Ok(page)
+}
+
+fn history_summary_columns(include_ocr_text: bool) -> &'static str {
+    if include_ocr_text {
+        HISTORY_SUMMARY_COLUMNS_WITH_OCR
+    } else {
+        HISTORY_SUMMARY_COLUMNS_WITHOUT_OCR
+    }
 }
 
 fn query_history_in_snapshot<F>(
     connection: &Connection,
     query: HistoryQuery,
+    icon_cache: &mut SourceAppIconCache,
     after_count: F,
 ) -> Result<HistoryPage, String>
 where
@@ -4145,10 +4457,10 @@ where
         list_parameters.push(Value::Text(id));
     }
     list_parameters.push(Value::Integer(i64::from(query.limit) + 1));
+    let summary_columns = history_summary_columns(!query.text.is_empty());
     let list_sql = format!(
-        "SELECT {HISTORY_SUMMARY_COLUMNS}
+        "SELECT {summary_columns}
          FROM {from}
-         LEFT JOIN source_app_icons ON source_app_icons.source_app = clips.source_app
          WHERE {list_predicate}
          ORDER BY clips.copied_at DESC, clips.id DESC LIMIT ?"
     );
@@ -4158,7 +4470,7 @@ where
     let mut items = statement
         .query_map(
             params_from_iter(list_parameters.iter()),
-            summary_history_item_from_row,
+            history_item_from_row,
         )
         .map_err(|error| error.to_string())?
         .collect::<Result<Vec<_>, _>>()
@@ -4167,6 +4479,7 @@ where
     let limit = query.limit as usize;
     let has_more = items.len() > limit;
     items.truncate(limit);
+    attach_source_app_icons_batch(connection, &mut items, icon_cache)?;
     load_query_metadata_batch(connection, &mut items)?;
     for item in &mut items {
         item.match_source = Some(history_match_source(&query.text, item));
@@ -4550,10 +4863,64 @@ fn history_contract_validation_failure(error: rusqlite::Error) -> HistoryInitial
     }
 }
 
-fn validate_current_history_contract(
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StartupVerificationState {
+    Verified,
+    PendingBackground { verified_revision: i64 },
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BackgroundVerifyStep {
+    QuickCheck,
+    ForeignKeys,
+    FtsIntegrity,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum BackgroundVerifyOutcome {
+    Passed,
+    NotNeeded,
+    RetryBusy,
+    Failed(String),
+}
+
+enum BackgroundStepError {
+    Busy,
+    Fatal {
+        reason: HistoryReadOnlyReason,
+        message: String,
+    },
+}
+
+fn classify_background_sqlite_error(error: &rusqlite::Error) -> BackgroundStepError {
+    match classify_sqlite_error(error) {
+        HistoryOpenFailure::ReadOnly(HistoryReadOnlyReason::Busy) => BackgroundStepError::Busy,
+        HistoryOpenFailure::ConfirmedCorruption(_) => BackgroundStepError::Fatal {
+            reason: HistoryReadOnlyReason::Incompatible,
+            message: error.to_string(),
+        },
+        HistoryOpenFailure::ReadOnly(reason) => BackgroundStepError::Fatal {
+            reason,
+            message: error.to_string(),
+        },
+    }
+}
+
+fn classify_background_init_failure(failure: HistoryInitializationFailure) -> BackgroundStepError {
+    match failure {
+        HistoryInitializationFailure::Sqlite(error) => classify_background_sqlite_error(&error),
+        HistoryInitializationFailure::Contract(message) => BackgroundStepError::Fatal {
+            reason: HistoryReadOnlyReason::Incompatible,
+            message,
+        },
+    }
+}
+
+fn validate_current_history_contract_structural(
     connection: &Connection,
-) -> Result<(), HistoryInitializationFailure> {
-    const SCHEMA_PROBES: [&str; 10] = [
+) -> Result<i64, HistoryInitializationFailure> {
+    const SCHEMA_PROBES: [&str; 11] = [
         "SELECT id, kind, title, plain_text, source_app, copied_at, updated_at,
                 pinned, search_terms, ocr_text, ocr_status, logical_bytes, color,
                 dimensions, permanent, collection_id, omitted_formats, image_hash
@@ -4568,6 +4935,8 @@ fn validate_current_history_contract(
         "SELECT term, clip_id FROM clip_search_short_terms LIMIT 0",
         "SELECT singleton, max_records, max_image_bytes, retention_days, revision
          FROM history_settings LIMIT 0",
+        "SELECT singleton, clean_shutdown, verified_schema_version, verified_revision
+         FROM history_meta LIMIT 0",
         "SELECT rowid, normalized_text FROM clip_search_fts LIMIT 0",
     ];
     for sql in SCHEMA_PROBES {
@@ -4585,12 +4954,15 @@ fn validate_current_history_contract(
                       'clip_search_after_update'
                     ))
                 OR (type = 'table' AND name = 'clip_search_fts')
-                OR (type = 'index' AND name = 'clip_search_incomplete_short')",
+                OR (type = 'index' AND name IN (
+                      'clip_search_incomplete_short',
+                      'clip_search_short_terms_clip_id'
+                    ))",
             [],
             |row| row.get(0),
         )
         .map_err(history_contract_validation_failure)?;
-    if expected_objects != 5 {
+    if expected_objects != 6 {
         return Err(contract_failure("历史数据库搜索结构不完整"));
     }
     let collection_objects: i64 = connection
@@ -4669,6 +5041,53 @@ fn validate_current_history_contract(
     drop(settings_rows);
     drop(settings_statement);
 
+    let mut meta_statement = connection
+        .prepare(
+            "SELECT singleton, clean_shutdown, verified_schema_version, verified_revision
+             FROM history_meta ORDER BY singleton LIMIT 2",
+        )
+        .map_err(history_contract_validation_failure)?;
+    let mut meta_rows = meta_statement
+        .query([])
+        .map_err(history_contract_validation_failure)?;
+    let Some(meta_row) = meta_rows
+        .next()
+        .map_err(history_contract_validation_failure)?
+    else {
+        return Err(contract_failure("历史启动元数据缺失"));
+    };
+    let meta_singleton = meta_row
+        .get::<_, i64>(0)
+        .map_err(history_contract_validation_failure)?;
+    let clean_shutdown = meta_row
+        .get::<_, i64>(1)
+        .map_err(history_contract_validation_failure)?;
+    let verified_schema_version = meta_row
+        .get::<_, i64>(2)
+        .map_err(history_contract_validation_failure)?;
+    let verified_revision = meta_row
+        .get::<_, i64>(3)
+        .map_err(history_contract_validation_failure)?;
+    if meta_rows
+        .next()
+        .map_err(history_contract_validation_failure)?
+        .is_some()
+        || meta_singleton != 1
+        || !matches!(clean_shutdown, 0 | 1)
+        || verified_schema_version < 0
+        || verified_revision < -1
+    {
+        return Err(contract_failure("历史启动元数据无效"));
+    }
+    drop(meta_rows);
+    drop(meta_statement);
+
+    Ok(revision)
+}
+
+fn validate_foreign_keys_contract(
+    connection: &Connection,
+) -> Result<(), HistoryInitializationFailure> {
     let mut foreign_key_statement = connection
         .prepare("PRAGMA foreign_key_check")
         .map_err(history_contract_validation_failure)?;
@@ -4682,9 +5101,12 @@ fn validate_current_history_contract(
     {
         return Err(contract_failure("历史数据库外键不一致"));
     }
-    drop(foreign_key_rows);
-    drop(foreign_key_statement);
+    Ok(())
+}
 
+fn validate_fts_integrity_contract(
+    connection: &Connection,
+) -> Result<(), HistoryInitializationFailure> {
     connection
         .execute(
             "INSERT INTO clip_search_fts(clip_search_fts, rank)
@@ -4692,6 +5114,60 @@ fn validate_current_history_contract(
             [],
         )
         .map_err(history_contract_validation_failure)?;
+    Ok(())
+}
+
+fn validate_current_history_contract(
+    connection: &Connection,
+) -> Result<(), HistoryInitializationFailure> {
+    let _ = validate_current_history_contract_structural(connection)?;
+    validate_foreign_keys_contract(connection)?;
+    validate_fts_integrity_contract(connection)?;
+    Ok(())
+}
+
+fn read_clean_shutdown_revision(
+    connection: &Connection,
+) -> Result<Option<i64>, HistoryOpenFailure> {
+    let meta = connection.query_row(
+        "SELECT m.clean_shutdown, m.verified_schema_version, m.verified_revision, s.revision
+         FROM history_meta AS m
+         JOIN history_settings AS s ON s.singleton = m.singleton
+         WHERE m.singleton = 1",
+        [],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        },
+    );
+    match meta {
+        Ok((1, verified_schema_version, verified_revision, current_revision))
+            if verified_schema_version == SCHEMA_VERSION
+                && verified_revision == current_revision =>
+        {
+            Ok(Some(current_revision))
+        }
+        Ok(_) | Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(error) => {
+            let classified = classify_sqlite_error(&error);
+            if matches!(classified, HistoryOpenFailure::ConfirmedCorruption(_)) {
+                Err(classified)
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
+fn clear_clean_shutdown_flag(connection: &Connection) -> Result<(), rusqlite::Error> {
+    connection.execute(
+        "UPDATE history_meta SET clean_shutdown = 0 WHERE singleton = 1 AND clean_shutdown <> 0",
+        [],
+    )?;
     Ok(())
 }
 
@@ -4719,6 +5195,12 @@ fn exact_file_exists(path: &Path) -> Result<bool, std::io::Error> {
 }
 
 fn open_history_database_once(data_directory: &Path) -> Result<Connection, HistoryOpenFailure> {
+    open_history_database_once_detailed(data_directory).map(|(connection, _)| connection)
+}
+
+fn open_history_database_once_detailed(
+    data_directory: &Path,
+) -> Result<(Connection, StartupVerificationState), HistoryOpenFailure> {
     let path = data_directory.join("history.sqlite3");
     let path_exists = exact_file_exists(&path)
         .map_err(|error| HistoryOpenFailure::ReadOnly(classify_io_error(&error)))?;
@@ -4748,6 +5230,26 @@ fn open_history_database_once(data_directory: &Path) -> Result<Connection, Histo
             HistoryReadOnlyReason::Incompatible,
         ));
     }
+    configure_history_database_connection_typed(&connection)
+        .map_err(|error| classify_sqlite_error(&error))?;
+
+    let needs_migration = application_id != APPLICATION_ID || schema_version != SCHEMA_VERSION;
+    if !needs_migration {
+        if let Some(verified_revision) = read_clean_shutdown_revision(&connection)? {
+            let current_revision = validate_current_history_contract_structural(&connection)
+                .map_err(|failure| failure.open_failure())?;
+            if current_revision == verified_revision {
+                // 打开即清除 clean_shutdown，确保后续异常崩溃/强退在下次启动走完整同步校验。
+                clear_clean_shutdown_flag(&connection)
+                    .map_err(|error| classify_sqlite_error(&error))?;
+                return Ok((
+                    connection,
+                    StartupVerificationState::PendingBackground { verified_revision },
+                ));
+            }
+        }
+    }
+
     match quick_check_is_ok(&connection) {
         Ok(true) => {}
         Ok(false) => {
@@ -4757,21 +5259,22 @@ fn open_history_database_once(data_directory: &Path) -> Result<Connection, Histo
         }
         Err(error) => return Err(classify_sqlite_error(&error)),
     }
-    configure_history_database_connection_typed(&connection)
-        .map_err(|error| classify_sqlite_error(&error))?;
     initialize_history_database_classified(&mut connection)
         .map_err(|failure| failure.open_failure())?;
     validate_current_history_contract(&connection).map_err(|failure| failure.open_failure())?;
-    match quick_check_is_ok(&connection) {
-        Ok(true) => {}
-        Ok(false) => {
-            return Err(HistoryOpenFailure::ConfirmedCorruption(
-                RecoveryReason::Corrupt,
-            ))
+    if needs_migration {
+        match quick_check_is_ok(&connection) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(HistoryOpenFailure::ConfirmedCorruption(
+                    RecoveryReason::Corrupt,
+                ))
+            }
+            Err(error) => return Err(classify_sqlite_error(&error)),
         }
-        Err(error) => return Err(classify_sqlite_error(&error)),
     }
-    Ok(connection)
+    clear_clean_shutdown_flag(&connection).map_err(|error| classify_sqlite_error(&error))?;
+    Ok((connection, StartupVerificationState::Verified))
 }
 
 fn create_recovery_directory(data_directory: &Path) -> Result<PathBuf, String> {
@@ -5183,16 +5686,38 @@ where
     }
 }
 
+#[cfg(test)]
 pub(crate) fn open_history_database_with_recovery(
     data_directory: &Path,
 ) -> Result<(Connection, HistoryHealth), HistoryHealth> {
     open_history_database_with_recovery_and_notice_loader(data_directory, load_recovery_notice)
 }
 
+fn open_history_database_with_recovery_detailed(
+    data_directory: &Path,
+) -> Result<(Connection, HistoryHealth, StartupVerificationState), HistoryHealth> {
+    open_history_database_with_recovery_detailed_and_notice_loader(
+        data_directory,
+        load_recovery_notice,
+    )
+}
+
+#[cfg(test)]
 fn open_history_database_with_recovery_and_notice_loader<L>(
     data_directory: &Path,
     load_notice: L,
 ) -> Result<(Connection, HistoryHealth), HistoryHealth>
+where
+    L: FnOnce(&Path) -> Result<Option<RecoveryNotice>, String>,
+{
+    open_history_database_with_recovery_detailed_and_notice_loader(data_directory, load_notice)
+        .map(|(connection, health, _)| (connection, health))
+}
+
+fn open_history_database_with_recovery_detailed_and_notice_loader<L>(
+    data_directory: &Path,
+    load_notice: L,
+) -> Result<(Connection, HistoryHealth, StartupVerificationState), HistoryHealth>
 where
     L: FnOnce(&Path) -> Result<Option<RecoveryNotice>, String>,
 {
@@ -5248,8 +5773,8 @@ where
     let recovery_is_incomplete = persisted_notice
         .as_ref()
         .is_some_and(|notice| notice.phase == RecoveryNoticePhase::Quarantined);
-    match open_history_database_once(data_directory) {
-        Ok(connection) => {
+    match open_history_database_once_detailed(data_directory) {
+        Ok((connection, verification)) => {
             if let Some(notice) = persisted_notice {
                 if notice.phase == RecoveryNoticePhase::Quarantined {
                     let recovered = RecoveryNotice {
@@ -5266,7 +5791,11 @@ where
                         ));
                     }
                 }
-                Ok((connection, health_from_recovery_notice(&notice)))
+                Ok((
+                    connection,
+                    health_from_recovery_notice(&notice),
+                    verification,
+                ))
             } else {
                 if stale_recovered_notice {
                     match fs::remove_file(&notice_path) {
@@ -5280,7 +5809,7 @@ where
                         }
                     }
                 }
-                Ok((connection, HistoryHealth::healthy()))
+                Ok((connection, HistoryHealth::healthy(), verification))
             }
         }
         Err(_) if recovery_is_incomplete => {
@@ -5297,6 +5826,7 @@ where
                     HistoryOpenFailure::ConfirmedCorruption(_) => HistoryReadOnlyReason::Unknown,
                 })
             })
+            .map(|(connection, health)| (connection, health, StartupVerificationState::Verified))
         }
         Err(HistoryOpenFailure::ReadOnly(reason)) => Err(HistoryHealth::read_only(reason)),
     }
@@ -5406,7 +5936,7 @@ fn validate_current_history_snapshot(path: &Path) -> Result<(), String> {
         return Err("备份数据库标识或版本无效".into());
     }
     let quick_check: String = connection
-        .query_row("PRAGMA quick_check", [], |row| row.get(0))
+        .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
         .map_err(|error| error.to_string())?;
     if quick_check != "ok" {
         return Err("备份数据库完整性检查失败".into());
@@ -5557,6 +6087,9 @@ pub(crate) struct HistoryRuntime {
     connection: Option<Connection>,
     health: HistoryHealth,
     pending_cleanup: BTreeMap<PathBuf, OwnedTemporaryFile>,
+    source_app_icon_cache: SourceAppIconCache,
+    startup_verification: StartupVerificationState,
+    last_fts_merge_revision: i64,
 }
 
 fn restore_staging_main_name(name: &str) -> Option<String> {
@@ -5626,16 +6159,24 @@ impl HistoryRuntime {
             connection: None,
             health: HistoryHealth::healthy(),
             pending_cleanup: BTreeMap::new(),
+            source_app_icon_cache: SourceAppIconCache::default(),
+            startup_verification: StartupVerificationState::Verified,
+            last_fts_merge_revision: 0,
         })
     }
 
     pub(crate) fn open(data_directory: PathBuf) -> Result<Self, String> {
         let staging_directory = data_directory.join("history-restore-staging");
         cleanup_restore_staging_orphans(&staging_directory)?;
-        let (connection, health) = match open_history_database_with_recovery(&data_directory) {
-            Ok((connection, health)) => (Some(connection), health),
-            Err(health) => (None, health),
-        };
+        let (connection, health, startup_verification) =
+            match open_history_database_with_recovery_detailed(&data_directory) {
+                Ok((connection, health, verification)) => (Some(connection), health, verification),
+                Err(health) => (None, health, StartupVerificationState::Failed),
+            };
+        let last_fts_merge_revision = connection
+            .as_ref()
+            .and_then(|connection| history_revision(connection).ok())
+            .unwrap_or(0);
         Ok(Self {
             staging_directory,
             prepared_restores: BTreeMap::new(),
@@ -5643,6 +6184,9 @@ impl HistoryRuntime {
             connection,
             health,
             pending_cleanup: BTreeMap::new(),
+            source_app_icon_cache: SourceAppIconCache::default(),
+            startup_verification,
+            last_fts_merge_revision,
         })
     }
 
@@ -5660,6 +6204,171 @@ impl HistoryRuntime {
             .as_mut()
             .ok_or_else(|| "历史数据库当前处于只读错误状态".to_owned())?;
         operation(connection)
+    }
+
+    pub(crate) fn query_history(&mut self, query: HistoryQuery) -> Result<HistoryPage, String> {
+        let _ = self.retry_pending_cleanup();
+        let connection = self
+            .connection
+            .as_ref()
+            .ok_or_else(|| "历史数据库当前处于只读错误状态".to_owned())?;
+        query_history_with_icon_cache(connection, query, &mut self.source_app_icon_cache)
+    }
+
+    pub(crate) fn apply_mutation(
+        &mut self,
+        mutation: HistoryMutation,
+    ) -> Result<HistoryMutationResult, String> {
+        let affected_apps = mutation
+            .upserts
+            .iter()
+            .filter(|item| {
+                item.payload_loaded && item.source_app_icon.is_some() && !item.source_app.is_empty()
+            })
+            .map(|item| item.source_app.clone())
+            .collect::<BTreeSet<_>>();
+        let result =
+            self.with_connection(|connection| apply_history_mutation(connection, mutation));
+        if result.is_ok() {
+            for source_app in affected_apps {
+                self.source_app_icon_cache.invalidate(&source_app);
+            }
+        }
+        result
+    }
+
+    pub(crate) fn clear_ordinary_history(&mut self) -> Result<u64, String> {
+        let result = self.with_connection(clear_ordinary_history);
+        if result.is_ok() {
+            self.source_app_icon_cache.clear();
+        }
+        result
+    }
+
+    pub(crate) fn needs_background_verification(&self) -> bool {
+        self.connection.is_some()
+            && matches!(
+                self.startup_verification,
+                StartupVerificationState::PendingBackground { .. }
+            )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn startup_verification_state(&self) -> StartupVerificationState {
+        self.startup_verification
+    }
+
+    pub(crate) fn run_background_verification_step(
+        &mut self,
+        step: BackgroundVerifyStep,
+    ) -> BackgroundVerifyOutcome {
+        if !self.needs_background_verification() {
+            return BackgroundVerifyOutcome::NotNeeded;
+        }
+        let Some(connection) = self.connection.as_ref() else {
+            return BackgroundVerifyOutcome::NotNeeded;
+        };
+        let step_result: Result<(), BackgroundStepError> = match step {
+            BackgroundVerifyStep::QuickCheck => match quick_check_is_ok(connection) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(BackgroundStepError::Fatal {
+                    reason: HistoryReadOnlyReason::Incompatible,
+                    message: "后台快速完整性校验未通过".to_owned(),
+                }),
+                Err(error) => Err(classify_background_sqlite_error(&error)),
+            },
+            BackgroundVerifyStep::ForeignKeys => {
+                validate_foreign_keys_contract(connection).map_err(classify_background_init_failure)
+            }
+            BackgroundVerifyStep::FtsIntegrity => validate_fts_integrity_contract(connection)
+                .map_err(classify_background_init_failure),
+        };
+        match step_result {
+            Ok(()) => {
+                if step == BackgroundVerifyStep::FtsIntegrity {
+                    self.startup_verification = StartupVerificationState::Verified;
+                }
+                BackgroundVerifyOutcome::Passed
+            }
+            Err(BackgroundStepError::Busy) => BackgroundVerifyOutcome::RetryBusy,
+            Err(BackgroundStepError::Fatal { reason, message }) => {
+                // 确认损坏或契约漂移时立即清除干净标记、关闭连接并切入只读错误态，杜绝继续写入损坏库。
+                let _ = clear_clean_shutdown_flag(connection);
+                self.startup_verification = StartupVerificationState::Failed;
+                self.connection = None;
+                self.health = HistoryHealth::read_only(reason);
+                self.source_app_icon_cache.clear();
+                BackgroundVerifyOutcome::Failed(message)
+            }
+        }
+    }
+
+    pub(crate) fn maybe_merge_fts_index(&mut self) -> Result<bool, String> {
+        let Some(connection) = self.connection.as_ref() else {
+            return Ok(false);
+        };
+        if self.health != HistoryHealth::healthy()
+            || self.startup_verification != StartupVerificationState::Verified
+        {
+            return Ok(false);
+        }
+        let current_revision = history_revision(connection)?;
+        if current_revision.saturating_sub(self.last_fts_merge_revision)
+            < FTS_INCREMENTAL_MERGE_WRITES
+        {
+            return Ok(false);
+        }
+        connection
+            .execute(
+                "INSERT INTO clip_search_fts(clip_search_fts, rank) VALUES('merge', ?1)",
+                [FTS_INCREMENTAL_MERGE_PAGES],
+            )
+            .map_err(|error| error.to_string())?;
+        self.last_fts_merge_revision = current_revision;
+        Ok(true)
+    }
+
+    pub(crate) fn prepare_clean_shutdown(&mut self) -> Result<bool, String> {
+        let Some(connection) = self.connection.take() else {
+            return Ok(false);
+        };
+        self.source_app_icon_cache.clear();
+        if self.health != HistoryHealth::healthy() {
+            return Ok(false);
+        }
+        let current_revision = history_revision(&connection)?;
+        let eligible = match self.startup_verification {
+            StartupVerificationState::Verified => true,
+            StartupVerificationState::PendingBackground { verified_revision } => {
+                current_revision == verified_revision
+            }
+            StartupVerificationState::Failed => false,
+        };
+        if !eligible {
+            return Ok(false);
+        }
+        let _ = connection.execute_batch("PRAGMA optimize;");
+        connection
+            .execute(
+                "UPDATE history_meta
+                 SET clean_shutdown = 1,
+                     verified_schema_version = ?1,
+                     verified_revision = ?2
+                 WHERE singleton = 1",
+                params![SCHEMA_VERSION, current_revision],
+            )
+            .map_err(|error| error.to_string())?;
+        if !matches!(
+            connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                row.get::<_, i64>(0)
+            }),
+            Ok(0)
+        ) {
+            let _ = connection.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        }
+        // 显式 drop 关闭连接：移除 -wal/-shm 并阻断退出窗口期内一切后续写入。
+        drop(connection);
+        Ok(true)
     }
 
     pub(crate) fn create_backup_at(&mut self, destination: &Path) -> Result<BackupResult, String> {
@@ -5794,19 +6503,30 @@ impl HistoryRuntime {
                 .as_ref()
                 .expect("owned runtime has data directory")
                 .clone();
-            match open_history_database_with_recovery(&data_directory) {
-                Ok((connection, health)) => {
+            match open_history_database_with_recovery_detailed(&data_directory) {
+                Ok((connection, health, verification)) => {
                     self.connection = Some(connection);
                     self.health = health;
+                    self.startup_verification = verification;
                 }
                 Err(health) => {
                     self.connection = None;
                     self.health = health;
+                    self.startup_verification = StartupVerificationState::Failed;
                 }
             }
         } else {
             self.connection = Some(connection);
+            if summary.is_ok() {
+                self.startup_verification = StartupVerificationState::Verified;
+            }
         }
+        self.source_app_icon_cache.clear();
+        self.last_fts_merge_revision = self
+            .connection
+            .as_ref()
+            .and_then(|connection| history_revision(connection).ok())
+            .unwrap_or(0);
 
         let mut remove = |path: &Path| fs::remove_file(path);
         let _ = self.cleanup_or_retain_with(timed.prepared.staging, &mut remove);
@@ -6033,7 +6753,7 @@ fn history_policy(connection: &Connection) -> Result<CapacityPolicy, String> {
 
 fn quick_check_is_ok(connection: &Connection) -> Result<bool, rusqlite::Error> {
     connection
-        .query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0))
+        .query_row("PRAGMA quick_check(1)", [], |row| row.get::<_, String>(0))
         .map(|result| result == "ok")
 }
 
@@ -6655,6 +7375,14 @@ where
                 ],
             )
             .map_err(|error| error.to_string())?;
+        transaction
+            .execute(
+                "UPDATE history_meta
+                 SET clean_shutdown = 0, verified_schema_version = 0, verified_revision = -1
+                 WHERE singleton = 1",
+                [],
+            )
+            .map_err(|error| error.to_string())?;
         after_table("history_settings")?;
         let fallback_stats = get_storage_stats(&transaction)?;
         transaction.commit().map_err(|error| error.to_string())?;
@@ -6709,6 +7437,13 @@ fn truncate_history_wal(connection: &Connection) -> Result<(), String> {
 }
 
 pub(crate) fn compact_history_database(connection: &Connection) -> Result<StorageStats, String> {
+    // 整理 FTS5 分片并更新查询统计后再 VACUUM，降低全文索引体积与碎片。
+    connection
+        .execute_batch(
+            "INSERT INTO clip_search_fts(clip_search_fts) VALUES('optimize');
+             PRAGMA optimize;",
+        )
+        .map_err(|error| error.to_string())?;
     truncate_history_wal(connection)?;
     connection
         .execute_batch("VACUUM")
@@ -7169,6 +7904,16 @@ mod tests {
         transaction.commit().expect("commit v12 fixture");
     }
 
+    fn create_v13_schema(database: &mut Connection) {
+        create_v12_schema(database);
+        let transaction = database.transaction().expect("begin v13 fixture");
+        migrate_to_v13(&transaction).expect("create v13 schema");
+        transaction
+            .execute_batch("PRAGMA user_version = 13")
+            .expect("set v13 schema version");
+        transaction.commit().expect("commit v13 fixture");
+    }
+
     fn column_exists(connection: &Connection, table: &str, column: &str) -> bool {
         let mut statement = connection
             .prepare(&format!("PRAGMA table_info({table})"))
@@ -7183,13 +7928,13 @@ mod tests {
     }
 
     #[test]
-    fn fresh_schema_uses_version_thirteen_with_unlimited_record_compatibility() {
+    fn fresh_schema_uses_version_fourteen_with_unlimited_record_compatibility() {
         let mut database = Connection::open_in_memory().expect("in-memory database");
 
         initialize_history_database(&mut database).expect("initialize fresh database");
 
         assert_eq!(pragma_i64(&database, "application_id"), 0x5150_5354);
-        assert_eq!(pragma_i64(&database, "user_version"), 13);
+        assert_eq!(pragma_i64(&database, "user_version"), 14);
         assert_eq!(pragma_i64(&database, "foreign_keys"), 1);
         assert!(column_exists(&database, "clips", "omitted_formats"));
         for table in [
@@ -7201,6 +7946,7 @@ mod tests {
             "clip_thumbnails",
             "clip_search_short_terms",
             "history_settings",
+            "history_meta",
         ] {
             assert!(table_exists(&database, table), "missing {table}");
         }
@@ -7259,7 +8005,7 @@ mod tests {
 
         initialize_history_database(&mut database).expect("migrate v12 policy");
 
-        assert_eq!(pragma_i64(&database, "user_version"), 13);
+        assert_eq!(pragma_i64(&database, "user_version"), 14);
         assert_eq!(
             database
                 .query_row(
@@ -8559,11 +9305,11 @@ mod tests {
     }
 
     #[test]
-    fn current_schema_is_v13_and_rejects_noncanonical_image_hashes() {
+    fn current_schema_is_v14_and_rejects_noncanonical_image_hashes() {
         let mut database = Connection::open_in_memory().expect("in-memory database");
         initialize_history_database(&mut database).expect("initialize current schema");
 
-        assert_eq!(SCHEMA_VERSION, 13);
+        assert_eq!(SCHEMA_VERSION, 14);
         let image_hash_column = database
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('clips') WHERE name = 'image_hash'",
@@ -14711,13 +15457,26 @@ mod tests {
         assert_eq!(serialized["payloadLoaded"], false);
         assert_eq!(serialized["matchSource"], "index");
         assert_eq!(serialized["searchTerms"], serde_json::json!([]));
-        assert!(HISTORY_SUMMARY_COLUMNS.contains("substr(clips.plain_text, 1, 512)"));
-        for forbidden in ["clip_formats.data", "image_url", "rtf_base64", "html"] {
-            assert!(
-                !HISTORY_SUMMARY_COLUMNS.contains(forbidden),
-                "summary projection contains {forbidden}"
-            );
+        for columns in [
+            HISTORY_SUMMARY_COLUMNS_WITHOUT_OCR,
+            HISTORY_SUMMARY_COLUMNS_WITH_OCR,
+        ] {
+            assert!(columns.contains("substr(clips.plain_text, 1, 512)"));
+            for forbidden in [
+                "clip_formats.data",
+                "image_url",
+                "rtf_base64",
+                "html",
+                "source_app_icons",
+            ] {
+                assert!(
+                    !columns.contains(forbidden),
+                    "summary projection contains {forbidden}"
+                );
+            }
         }
+        assert!(!HISTORY_SUMMARY_COLUMNS_WITHOUT_OCR.contains("clips.ocr_text"));
+        assert!(HISTORY_SUMMARY_COLUMNS_WITH_OCR.contains("clips.ocr_text"));
 
         let full = get_clip_payload(&database, "rich-summary")
             .expect("hydrate full payload")
@@ -14729,8 +15488,9 @@ mod tests {
         assert!(full.html.is_some());
         assert!(full.rtf_base64.is_some());
 
-        assert_eq!(traced_history_query_select_count(&mut database, 1), 4);
-        assert_eq!(traced_history_query_select_count(&mut database, 100), 4);
+        // 列表查询拆出批量图标查询：无缓存时额外 1 条 IN (...) 语句，且不随页大小增长。
+        assert_eq!(traced_history_query_select_count(&mut database, 1), 5);
+        assert_eq!(traced_history_query_select_count(&mut database, 100), 5);
     }
 
     #[test]
@@ -14953,5 +15713,862 @@ mod tests {
         assert!(load_history(&database)
             .expect("load after rejected IDs")
             .is_empty());
+    }
+
+    #[test]
+    fn v13_migration_creates_short_terms_clip_id_index_and_history_meta_contract() {
+        let mut database = Connection::open_in_memory().expect("in-memory v13 database");
+        create_v13_schema(&mut database);
+        database
+            .execute(
+                "INSERT INTO clips(
+                   id, kind, title, plain_text, source_app, copied_at, updated_at,
+                   pinned, permanent, search_terms, logical_bytes
+                 ) VALUES (
+                   'v13-clip', 'text', '标题', '测', 'Notepad',
+                   '2026-07-01T00:00:00.000Z', '2026-07-01T00:00:00.000Z', 0, 0, '[]', 3
+                 )",
+                [],
+            )
+            .expect("seed v13 clip");
+        database
+            .execute(
+                "INSERT INTO clip_search(clip_id, normalized_text) VALUES ('v13-clip', '标题 测 notepad')",
+                [],
+            )
+            .expect("seed v13 clip_search");
+        database
+            .execute(
+                "INSERT INTO clip_search_short_terms(term, clip_id) VALUES ('测', 'v13-clip')",
+                [],
+            )
+            .expect("seed v13 short term");
+
+        initialize_history_database(&mut database).expect("migrate v13 to v14");
+
+        assert_eq!(pragma_i64(&database, "user_version"), 14);
+        assert!(table_exists(&database, "history_meta"));
+        let meta = database
+            .query_row(
+                "SELECT singleton, clean_shutdown, verified_schema_version, verified_revision
+                 FROM history_meta",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                },
+            )
+            .expect("read history_meta singleton");
+        assert_eq!(meta, (1, 0, 0, -1));
+        assert!(database
+            .execute(
+                "INSERT INTO history_meta(
+                   singleton, clean_shutdown, verified_schema_version, verified_revision
+                 ) VALUES (2, 0, 0, -1)",
+                [],
+            )
+            .is_err());
+
+        for sql in [
+            "EXPLAIN QUERY PLAN DELETE FROM clip_search_short_terms WHERE clip_id = ?1",
+            "EXPLAIN QUERY PLAN SELECT term FROM clip_search_short_terms WHERE clip_id = ?1 ORDER BY term",
+        ] {
+            let mut statement = database.prepare(sql).expect("prepare query plan");
+            let details = statement
+                .query_map(["v13-clip"], |row| row.get::<_, String>(3))
+                .expect("query plan rows")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("collect plan details")
+                .join(" | ");
+            assert!(
+                details.contains("clip_search_short_terms_clip_id"),
+                "expected index clip_search_short_terms_clip_id in plan `{details}`"
+            );
+            assert!(
+                !details.contains("SCAN"),
+                "unexpected full scan in plan `{details}`"
+            );
+            assert!(
+                !details.contains("USE TEMP B-TREE"),
+                "unexpected temp B-tree sort in plan `{details}`"
+            );
+        }
+
+        database
+            .execute_batch("DROP INDEX clip_search_short_terms_clip_id")
+            .expect("drop clip_id index fixture");
+        assert!(validate_current_history_contract(&database).is_err());
+
+        database
+            .execute_batch(
+                "CREATE INDEX clip_search_short_terms_clip_id
+                 ON clip_search_short_terms(clip_id);
+                 DROP TABLE history_meta;",
+            )
+            .expect("restore index and drop history_meta fixture");
+        assert!(validate_current_history_contract(&database).is_err());
+    }
+
+    #[test]
+    fn summary_metadata_update_skips_search_rebuild_when_title_is_unchanged() {
+        let mut database = Connection::open_in_memory().expect("in-memory database");
+        initialize_history_database(&mut database).expect("initialize database");
+        let collection =
+            create_history_collection(&mut database, "常用").expect("create collection");
+        let mut item = text_item("meta-only", "2026-07-01T00:00:00.000Z");
+        item.title = "原始标题".into();
+        item.content = "短词测".into();
+        apply_history_mutation(
+            &mut database,
+            mutation(vec![item.clone()], CapacityPolicy::default()),
+        )
+        .expect("insert clip");
+
+        database
+            .execute_batch(
+                "CREATE TEMP TABLE search_rebuild_audit(hit INTEGER NOT NULL);
+                 CREATE TEMP TRIGGER audit_short_term_rebuilds
+                 AFTER DELETE ON clip_search_short_terms
+                 BEGIN
+                     INSERT INTO search_rebuild_audit(hit) VALUES (1);
+                 END;",
+            )
+            .expect("install search rebuild audit trigger");
+
+        let mut summary_patch = query_history(&database, HistoryQuery::default())
+            .expect("query summary row")
+            .items
+            .into_iter()
+            .next()
+            .expect("summary row exists");
+        assert!(!summary_patch.payload_loaded);
+        summary_patch.pinned = true;
+        summary_patch.collection_id = Some(collection.id.clone());
+        summary_patch.updated_at = "2026-07-02T00:00:00.000Z".into();
+        apply_history_mutation(
+            &mut database,
+            mutation(vec![summary_patch.clone()], CapacityPolicy::default()),
+        )
+        .expect("update pin and collection without changing title");
+
+        let rebuilds_after_pin: i64 = database
+            .query_row("SELECT COUNT(*) FROM search_rebuild_audit", [], |row| {
+                row.get(0)
+            })
+            .expect("count rebuilds after pin");
+        assert_eq!(rebuilds_after_pin, 0);
+
+        let updated = get_clip_payload(&database, "meta-only")
+            .expect("load updated clip")
+            .expect("clip exists");
+        assert!(updated.pinned);
+        assert_eq!(
+            updated.collection_id.as_deref(),
+            Some(collection.id.as_str())
+        );
+
+        summary_patch.title = "全新的查找标题".into();
+        summary_patch.updated_at = "2026-07-03T00:00:00.000Z".into();
+        apply_history_mutation(
+            &mut database,
+            mutation(vec![summary_patch], CapacityPolicy::default()),
+        )
+        .expect("update title via summary metadata");
+
+        let rebuilds_after_title: i64 = database
+            .query_row("SELECT COUNT(*) FROM search_rebuild_audit", [], |row| {
+                row.get(0)
+            })
+            .expect("count rebuilds after title change");
+        assert!(rebuilds_after_title > 0);
+        assert_eq!(
+            query_ids(&database, history_query("全新的查找标题")),
+            vec!["meta-only"]
+        );
+    }
+
+    #[test]
+    fn connection_configuration_sets_cache_size_and_memory_temp_store_without_mmap() {
+        let directory = temporary_history_directory("pragma-config");
+        let path = directory.join("history.sqlite3");
+        let database = Connection::open(&path).expect("open file database");
+        configure_history_database_connection(&database).expect("configure database");
+
+        assert_eq!(pragma_i64(&database, "cache_size"), -16_384);
+        assert_eq!(pragma_i64(&database, "temp_store"), 2);
+        assert_eq!(pragma_i64(&database, "mmap_size"), 0);
+
+        drop(database);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn clean_shutdown_enables_fast_startup_and_background_verification_catches_drift() {
+        let directory = temporary_history_directory("clean-shutdown-fast-startup");
+        let live_path = directory.join("history.sqlite3");
+
+        // 1. 首次创建：同步校验直接完成。
+        let mut runtime = HistoryRuntime::open(directory.clone()).expect("open new runtime");
+        assert_eq!(
+            runtime.startup_verification_state(),
+            StartupVerificationState::Verified
+        );
+        assert!(!runtime.needs_background_verification());
+
+        runtime
+            .apply_mutation(mutation(
+                vec![text_item("clean-1", "2026-07-01T00:00:00.000Z")],
+                CapacityPolicy::default(),
+            ))
+            .expect("insert clip");
+        assert!(runtime
+            .prepare_clean_shutdown()
+            .expect("mark clean shutdown"));
+        drop(runtime);
+
+        // 2. 干净重开：走快速启动通道并立即清除磁盘 clean_shutdown=0。
+        let mut runtime = HistoryRuntime::open(directory.clone()).expect("fast reopen runtime");
+        assert!(matches!(
+            runtime.startup_verification_state(),
+            StartupVerificationState::PendingBackground { .. }
+        ));
+        assert!(runtime.needs_background_verification());
+        let disk_clean_flag = runtime
+            .with_connection(|connection| {
+                connection
+                    .query_row(
+                        "SELECT clean_shutdown FROM history_meta WHERE singleton = 1",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .map_err(|error| error.to_string())
+            })
+            .expect("read cleared clean flag");
+        assert_eq!(disk_clean_flag, 0);
+
+        for step in [
+            BackgroundVerifyStep::QuickCheck,
+            BackgroundVerifyStep::ForeignKeys,
+            BackgroundVerifyStep::FtsIntegrity,
+        ] {
+            assert_eq!(
+                runtime.run_background_verification_step(step),
+                BackgroundVerifyOutcome::Passed
+            );
+        }
+        assert_eq!(
+            runtime.startup_verification_state(),
+            StartupVerificationState::Verified
+        );
+        assert!(!runtime.needs_background_verification());
+
+        // 3. 非干净退出（未调用 prepare_clean_shutdown）：下次启动必须同步全量校验。
+        drop(runtime);
+        let mut runtime = HistoryRuntime::open(directory.clone()).expect("dirty reopen runtime");
+        assert_eq!(
+            runtime.startup_verification_state(),
+            StartupVerificationState::Verified
+        );
+        assert!(!runtime.needs_background_verification());
+
+        // 4. revision 漂移（标记干净关闭后外部修改 revision）：跳过快速通道，同步校验。
+        assert!(runtime
+            .prepare_clean_shutdown()
+            .expect("mark clean shutdown before revision drift"));
+        drop(runtime);
+        {
+            let external = Connection::open(&live_path).expect("open external connection");
+            external
+                .execute(
+                    "UPDATE history_settings SET revision = revision + 1 WHERE singleton = 1",
+                    [],
+                )
+                .expect("bump revision externally");
+        }
+        let mut runtime =
+            HistoryRuntime::open(directory.clone()).expect("reopen after revision drift");
+        assert_eq!(
+            runtime.startup_verification_state(),
+            StartupVerificationState::Verified
+        );
+
+        // 5. 后台巡检发现外键损坏：立刻关闭连接、切入只读错误态且拒绝再次标记干净关闭。
+        assert!(runtime
+            .prepare_clean_shutdown()
+            .expect("mark clean shutdown before fk injection"));
+        drop(runtime);
+        {
+            let external = Connection::open(&live_path).expect("open external fk tamper");
+            external
+                .execute_batch(
+                    "PRAGMA foreign_keys = OFF;
+                     INSERT INTO clip_formats(clip_id, format, data)
+                     VALUES ('orphan-clip', 'html', CAST('<b>x</b>' AS BLOB));",
+                )
+                .expect("inject orphan foreign key");
+        }
+        let mut runtime =
+            HistoryRuntime::open(directory.clone()).expect("fast reopen before background fk");
+        assert!(runtime.needs_background_verification());
+        assert!(matches!(
+            runtime.run_background_verification_step(BackgroundVerifyStep::ForeignKeys),
+            BackgroundVerifyOutcome::Failed(_)
+        ));
+        assert_eq!(
+            runtime.startup_verification_state(),
+            StartupVerificationState::Failed
+        );
+        assert_eq!(
+            runtime.health(),
+            HistoryHealth::read_only(HistoryReadOnlyReason::Incompatible)
+        );
+        assert!(runtime.with_connection(|_| Ok(())).is_err());
+        assert!(!runtime
+            .prepare_clean_shutdown()
+            .expect("failed verification must refuse clean shutdown mark"));
+
+        drop(runtime);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn runtime_icon_cache_avoids_redundant_writes_and_invalidates_on_update_clear_and_restore() {
+        let directory = temporary_history_directory("icon-cache-lifecycle");
+        let backup_path = directory.join("backup.sqlite3");
+        let icon_v1 = rgba_icon_data_url([10, 20, 30, 255]);
+        let icon_v2 = rgba_icon_data_url([200, 50, 40, 255]);
+
+        let mut runtime = HistoryRuntime::open(directory.clone()).expect("open runtime");
+        let mut first = text_item(
+            "icon-1",
+            &Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        );
+        first.source_app = "Notepad".into();
+        first.source_app_icon = Some(icon_v1.clone());
+        runtime
+            .apply_mutation(mutation(vec![first.clone()], CapacityPolicy::default()))
+            .expect("insert clip with icon v1");
+
+        // 创建包含 icon_v1 的备份供后续恢复失效验证。
+        runtime
+            .create_backup_at(&backup_path)
+            .expect("create backup with icon v1");
+
+        // 首次查询命中并写入内存缓存。
+        let page = runtime
+            .query_history(HistoryQuery::default())
+            .expect("query icon v1");
+        assert_eq!(
+            page.items[0].source_app_icon.as_deref(),
+            Some(icon_v1.as_str())
+        );
+
+        // 安装更新计数触发器：相同图标字节再次 upsert 不应触发 SQLite 重写。
+        runtime
+            .with_connection(|connection| {
+                connection
+                    .execute_batch(
+                        "CREATE TEMP TABLE icon_write_audit(hit INTEGER NOT NULL);
+                         CREATE TEMP TRIGGER audit_icon_updates
+                         AFTER UPDATE ON source_app_icons
+                         BEGIN
+                             INSERT INTO icon_write_audit(hit) VALUES (1);
+                         END;",
+                    )
+                    .map_err(|error| error.to_string())
+            })
+            .expect("install icon write audit trigger");
+
+        let mut same_icon_clip = text_item(
+            "icon-2",
+            &Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        );
+        same_icon_clip.source_app = "Notepad".into();
+        same_icon_clip.source_app_icon = Some(icon_v1.clone());
+        runtime
+            .apply_mutation(mutation(vec![same_icon_clip], CapacityPolicy::default()))
+            .expect("upsert clip with unchanged icon");
+        let updates_same = runtime
+            .with_connection(|connection| {
+                connection
+                    .query_row("SELECT COUNT(*) FROM icon_write_audit", [], |row| {
+                        row.get::<_, i64>(0)
+                    })
+                    .map_err(|error| error.to_string())
+            })
+            .expect("count icon updates after unchanged bytes");
+        assert_eq!(updates_same, 0);
+
+        // 变更图标字节：触发更新并使缓存失效。
+        let mut changed_icon_clip = text_item(
+            "icon-3",
+            &Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        );
+        changed_icon_clip.source_app = "Notepad".into();
+        changed_icon_clip.source_app_icon = Some(icon_v2.clone());
+        runtime
+            .apply_mutation(mutation(vec![changed_icon_clip], CapacityPolicy::default()))
+            .expect("upsert clip with updated icon");
+        let updates_changed = runtime
+            .with_connection(|connection| {
+                connection
+                    .query_row("SELECT COUNT(*) FROM icon_write_audit", [], |row| {
+                        row.get::<_, i64>(0)
+                    })
+                    .map_err(|error| error.to_string())
+            })
+            .expect("count icon updates after changed bytes");
+        assert_eq!(updates_changed, 1);
+
+        let page_v2 = runtime
+            .query_history(HistoryQuery::default())
+            .expect("query updated icon v2");
+        assert_eq!(
+            page_v2.items[0].source_app_icon.as_deref(),
+            Some(icon_v2.as_str())
+        );
+
+        // 恢复含 icon_v1 的备份必须清空缓存，查询回到 icon_v1。
+        let token = match runtime
+            .prepare_restore_source(&backup_path)
+            .expect("prepare restore")
+        {
+            PreparedRestoreResult::Prepared { token, .. } => token,
+            PreparedRestoreResult::Cancelled {} => panic!("unexpected cancelled restore"),
+        };
+        runtime
+            .commit_restore_token(&token)
+            .expect("commit restore");
+        let page_restored = runtime
+            .query_history(HistoryQuery::default())
+            .expect("query restored icon v1");
+        assert_eq!(
+            page_restored.items[0].source_app_icon.as_deref(),
+            Some(icon_v1.as_str())
+        );
+
+        // 清空普通历史会清掉图标缓存。
+        let removed = runtime
+            .clear_ordinary_history()
+            .expect("clear ordinary history");
+        assert_eq!(removed, 1);
+        assert!(runtime.source_app_icon_cache.entries.is_empty());
+
+        drop(runtime);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn empty_query_skips_ocr_text_projection_while_text_search_retains_ocr_matching() {
+        let mut database = Connection::open_in_memory().expect("in-memory database");
+        initialize_history_database(&mut database).expect("initialize database");
+        let png = rgba_png_bytes([12, 34, 56, 255]);
+        let mut image = image_item("ocr-proj", "2026-07-01T00:00:00.000Z", &png);
+        image.image_hash = Some("a".repeat(64));
+        image.ocr_text = Some("invoice-9988".into());
+        image.ocr_status = Some("completed".into());
+        apply_history_mutation(
+            &mut database,
+            mutation(vec![image], CapacityPolicy::default()),
+        )
+        .expect("insert image with ocr text");
+
+        assert!(!history_summary_columns(false).contains("clips.ocr_text"));
+        assert!(history_summary_columns(true).contains("clips.ocr_text"));
+
+        let empty_page = query_history(&database, HistoryQuery::default()).expect("empty query");
+        assert_eq!(empty_page.items.len(), 1);
+        assert!(empty_page.items[0].ocr_text.is_none());
+
+        let search_page =
+            query_history(&database, history_query("invoice-9988")).expect("ocr text search");
+        assert_eq!(search_page.items.len(), 1);
+        assert_eq!(search_page.items[0].id, "ocr-proj");
+        assert_eq!(
+            search_page.items[0].match_source,
+            Some(HistoryMatchSource::Ocr)
+        );
+    }
+
+    #[test]
+    fn thumbnail_png_header_validation_accepts_valid_png_and_rejects_malformed_or_oversized() {
+        let valid_64 = rgba_png_bytes([1, 2, 3, 255]);
+        assert!(thumbnail_png_header_is_safe(&valid_64));
+
+        let mut valid_96 = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(RgbaImage::from_pixel(96, 96, image::Rgba([4, 5, 6, 255])))
+            .write_to(&mut valid_96, ImageFormat::Png)
+            .expect("encode 96px thumbnail");
+        assert!(thumbnail_png_header_is_safe(&valid_96.into_inner()));
+
+        let mut oversized_dim = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(RgbaImage::from_pixel(
+            HISTORY_THUMBNAIL_MAX_DIMENSION + 1,
+            32,
+            image::Rgba([7, 8, 9, 255]),
+        ))
+        .write_to(&mut oversized_dim, ImageFormat::Png)
+        .expect("encode oversized dimension png");
+        assert!(!thumbnail_png_header_is_safe(&oversized_dim.into_inner()));
+
+        assert!(!thumbnail_png_header_is_safe(b"not a png"));
+        assert!(!thumbnail_png_header_is_safe(
+            &valid_64[..valid_64.len() - 4]
+        ));
+
+        let mut oversized_bytes = valid_64.clone();
+        oversized_bytes.resize(HISTORY_THUMBNAIL_PNG_MAX_BYTES + 1, 0);
+        assert!(!thumbnail_png_header_is_safe(&oversized_bytes));
+    }
+
+    #[test]
+    fn compact_runs_fts_optimize_and_runtime_merges_fts_after_write_threshold() {
+        let directory = temporary_history_directory("fts-optimize-and-merge");
+        let mut runtime = HistoryRuntime::open(directory.clone()).expect("open runtime");
+
+        // 低于写入阈值时不触发增量 merge。
+        runtime
+            .apply_mutation(mutation(
+                vec![text_item("fts-0", "2026-07-01T00:00:00.000Z")],
+                CapacityPolicy::default(),
+            ))
+            .expect("insert initial clip");
+        assert!(!runtime
+            .maybe_merge_fts_index()
+            .expect("skip merge below threshold"));
+
+        // 累积达到 FTS_INCREMENTAL_MERGE_WRITES 修订后触发 VALUES('merge', 200)。
+        for index in 1..=FTS_INCREMENTAL_MERGE_WRITES {
+            let mut item = text_item(
+                &format!("fts-{index}"),
+                &format!("2026-07-01T00:{:02}:{:02}.000Z", index / 60, index % 60),
+            );
+            item.content = format!("检索碎片治理样本-{index}");
+            runtime
+                .apply_mutation(mutation(vec![item], CapacityPolicy::default()))
+                .expect("insert clip for fts merge");
+        }
+        assert!(runtime
+            .maybe_merge_fts_index()
+            .expect("merge runs once revision threshold reached"));
+        assert!(!runtime
+            .maybe_merge_fts_index()
+            .expect("merge resets revision watermark"));
+
+        // compact_history_database 执行 FTS optimize + PRAGMA optimize + VACUUM 且不破坏检索。
+        let stats = runtime
+            .with_connection(|connection| compact_history_database(connection))
+            .expect("compact with fts optimize");
+        assert_eq!(
+            stats.record_count,
+            (FTS_INCREMENTAL_MERGE_WRITES + 1) as u64
+        );
+        let page = runtime
+            .query_history(history_query("检索碎片治理样本-50"))
+            .expect("query after fts optimize and compact");
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].id, "fts-50");
+
+        drop(runtime);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn prune_capacity_skips_image_budget_scan_when_mutation_touches_no_images_and_budget_unchanged()
+    {
+        thread_local! {
+            static IMAGE_SUM_SCANS: Cell<usize> = const { Cell::new(0) };
+        }
+        fn trace_image_sum_scan(event: TraceEvent<'_>) {
+            let TraceEvent::Stmt(_, statement) = event else {
+                return;
+            };
+            if statement.contains("SUM(length(data))") && statement.contains("format = 'image'") {
+                IMAGE_SUM_SCANS.with(|count| count.set(count.get() + 1));
+            }
+        }
+
+        let mut database = Connection::open_in_memory().expect("in-memory database");
+        initialize_history_database(&mut database).expect("initialize database");
+        let policy = CapacityPolicy {
+            max_records: UNLIMITED_HISTORY_RECORDS,
+            max_image_bytes: 1024 * 1024,
+            retention_days: None,
+        };
+        store_png_image(&mut database, "img-seed", [10, 20, 30, 255]);
+        apply_history_mutation(&mut database, mutation(Vec::new(), policy.clone()))
+            .expect("sync initial policy");
+
+        IMAGE_SUM_SCANS.with(|count| count.set(0));
+        database
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(trace_image_sum_scan),
+            )
+            .expect("start trace");
+
+        // 纯文本写入且 max_image_bytes 未下调：必须跳过图片字节总和扫描。
+        apply_history_mutation(
+            &mut database,
+            mutation(
+                vec![text_item("txt-no-img-scan", "2026-07-02T00:00:00.000Z")],
+                policy.clone(),
+            ),
+        )
+        .expect("insert text without image scan");
+        assert_eq!(IMAGE_SUM_SCANS.with(Cell::get), 0);
+
+        // 下调 max_image_bytes：必须重新扫描并执行图片剪枝。
+        let tighter = CapacityPolicy {
+            max_image_bytes: 1,
+            ..policy
+        };
+        let pruned = apply_history_mutation(&mut database, mutation(Vec::new(), tighter))
+            .expect("prune when image budget lowered");
+        database
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                None::<fn(TraceEvent<'_>)>,
+            )
+            .expect("stop trace");
+        assert_eq!(IMAGE_SUM_SCANS.with(Cell::get), 1);
+        assert_eq!(pruned.pruned_ids, vec!["img-seed"]);
+    }
+
+    #[test]
+    fn image_upsert_writes_thumbnail_inside_same_transaction_and_decodes_rtf_once() {
+        let mut database = Connection::open_in_memory().expect("in-memory database");
+        initialize_history_database(&mut database).expect("initialize database");
+
+        // 生成 200x100 大于 96px 的 PNG，验证 Triangle 缩略图在同事务落库。
+        let mut large_png = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(RgbaImage::from_pixel(
+            200,
+            100,
+            image::Rgba([30, 120, 210, 255]),
+        ))
+        .write_to(&mut large_png, ImageFormat::Png)
+        .expect("encode 200x100 png");
+        let large_png = large_png.into_inner();
+        let img = image_item("tx-thumb", "2026-07-01T00:00:00.000Z", &large_png);
+
+        let rtf_raw = br"{\rtf1\ansi QuickPaste RTF}";
+        let mut rtf_item = text_item("tx-rtf", "2026-07-01T00:01:00.000Z");
+        rtf_item.formats = vec!["text".into(), "rtf".into()];
+        rtf_item.rtf_base64 = Some(STANDARD.encode(rtf_raw));
+
+        apply_history_mutation(
+            &mut database,
+            mutation(vec![img, rtf_item.clone()], CapacityPolicy::default()),
+        )
+        .expect("upsert image and rtf");
+
+        let cached_thumb = cached_thumbnail_png(&database, "tx-thumb")
+            .expect("read cached thumbnail")
+            .expect("thumbnail written in same transaction");
+        assert!(thumbnail_png_header_is_safe(&cached_thumb));
+        let decoded_thumb = image::load_from_memory_with_format(&cached_thumb, ImageFormat::Png)
+            .expect("decode thumbnail");
+        assert_eq!((decoded_thumb.width(), decoded_thumb.height()), (96, 48));
+
+        let stored_logical: i64 = database
+            .query_row(
+                "SELECT logical_bytes FROM clips WHERE id = 'tx-rtf'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read rtf logical bytes");
+        assert_eq!(
+            stored_logical,
+            (rtf_item.content.len() + rtf_raw.len()) as i64
+        );
+        let loaded_rtf = get_clip_payload(&database, "tx-rtf")
+            .expect("load rtf payload")
+            .expect("rtf payload exists");
+        assert_eq!(loaded_rtf.rtf_base64, rtf_item.rtf_base64);
+    }
+
+    #[test]
+    fn background_verification_retries_on_busy_without_closing_connection() {
+        let busy_error = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: rusqlite::ErrorCode::DatabaseBusy,
+                extended_code: rusqlite::ffi::SQLITE_BUSY,
+            },
+            None,
+        );
+        assert!(matches!(
+            classify_background_sqlite_error(&busy_error),
+            BackgroundStepError::Busy
+        ));
+        let corrupt_error = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: rusqlite::ErrorCode::DatabaseCorrupt,
+                extended_code: rusqlite::ffi::SQLITE_CORRUPT,
+            },
+            None,
+        );
+        assert!(matches!(
+            classify_background_sqlite_error(&corrupt_error),
+            BackgroundStepError::Fatal {
+                reason: HistoryReadOnlyReason::Incompatible,
+                ..
+            }
+        ));
+
+        let directory = temporary_history_directory("bg-verify-busy-retry");
+        let live_path = directory.join("history.sqlite3");
+        let mut runtime = HistoryRuntime::open(directory.clone()).expect("open runtime");
+        runtime
+            .apply_mutation(mutation(
+                vec![text_item("busy-1", "2026-07-01T00:00:00.000Z")],
+                CapacityPolicy::default(),
+            ))
+            .expect("seed clip");
+        assert!(runtime
+            .prepare_clean_shutdown()
+            .expect("clean shutdown before reopen"));
+        drop(runtime);
+
+        let mut runtime = HistoryRuntime::open(directory.clone()).expect("fast reopen");
+        assert!(runtime.needs_background_verification());
+        runtime
+            .with_connection(|connection| {
+                connection
+                    .busy_timeout(Duration::from_millis(20))
+                    .map_err(|error| error.to_string())
+            })
+            .expect("shorten busy timeout for test");
+
+        // 外部连接持有 WAL 写锁触发真实 SQLITE_BUSY：FtsIntegrity 必须返回 RetryBusy，不得关闭连接或误判只读。
+        let blocker = Connection::open(&live_path).expect("open external blocker");
+        blocker
+            .execute_batch(
+                "BEGIN IMMEDIATE;
+                 UPDATE history_settings SET revision = revision WHERE singleton = 1;",
+            )
+            .expect("acquire WAL write lock");
+        assert_eq!(
+            runtime.run_background_verification_step(BackgroundVerifyStep::FtsIntegrity),
+            BackgroundVerifyOutcome::RetryBusy
+        );
+        assert_eq!(runtime.health(), HistoryHealth::healthy());
+        assert!(runtime.needs_background_verification());
+        assert!(runtime.connection.is_some());
+        drop(blocker);
+
+        for step in [
+            BackgroundVerifyStep::QuickCheck,
+            BackgroundVerifyStep::ForeignKeys,
+            BackgroundVerifyStep::FtsIntegrity,
+        ] {
+            assert_eq!(
+                runtime.run_background_verification_step(step),
+                BackgroundVerifyOutcome::Passed
+            );
+        }
+        assert_eq!(
+            runtime.startup_verification_state(),
+            StartupVerificationState::Verified
+        );
+
+        drop(runtime);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn source_app_icon_cache_at_capacity_preserves_icons_for_entire_current_page() {
+        let mut database = Connection::open_in_memory().expect("in-memory database");
+        initialize_history_database(&mut database).expect("initialize database");
+        let cached_icon = rgba_icon_data_url([10, 20, 30, 255]);
+        let fresh_icon = rgba_icon_data_url([200, 100, 40, 255]);
+
+        let mut upserts = Vec::new();
+        for idx in 0..4 {
+            let mut cached_item = text_item(
+                &format!("cached-{idx}"),
+                &format!("2026-07-01T00:00:0{idx}.000Z"),
+            );
+            cached_item.source_app = format!("CachedApp-{idx}");
+            cached_item.source_app_icon = Some(cached_icon.clone());
+            upserts.push(cached_item);
+
+            let mut fresh_item = text_item(
+                &format!("fresh-{idx}"),
+                &format!("2026-07-01T00:01:0{idx}.000Z"),
+            );
+            fresh_item.source_app = format!("FreshApp-{idx}");
+            fresh_item.source_app_icon = Some(fresh_icon.clone());
+            upserts.push(fresh_item);
+        }
+        apply_history_mutation(&mut database, mutation(upserts, CapacityPolicy::default()))
+            .expect("seed clips and icons");
+
+        // 预先将缓存填满到上限 256，包含 4 个当前页命中项和 252 个其他应用。
+        let mut cache = SourceAppIconCache::default();
+        for idx in 0..4 {
+            cache.insert(format!("CachedApp-{idx}"), Some(cached_icon.clone()));
+        }
+        for idx in 4..SOURCE_APP_ICON_CACHE_CAPACITY {
+            cache.insert(format!("FillerApp-{idx}"), None);
+        }
+        assert_eq!(cache.entries.len(), SOURCE_APP_ICON_CACHE_CAPACITY);
+
+        let page = query_history_with_icon_cache(&database, HistoryQuery::default(), &mut cache)
+            .expect("query page across cache capacity boundary");
+        assert_eq!(page.items.len(), 8);
+        for item in &page.items {
+            let expected = if item.source_app.starts_with("CachedApp-") {
+                cached_icon.as_str()
+            } else {
+                fresh_icon.as_str()
+            };
+            assert_eq!(
+                item.source_app_icon.as_deref(),
+                Some(expected),
+                "icon dropped for {} when cache reached capacity",
+                item.source_app
+            );
+        }
+    }
+
+    #[test]
+    fn prepare_clean_shutdown_closes_connection_and_blocks_post_shutdown_writes() {
+        let directory = temporary_history_directory("clean-shutdown-closes-conn");
+        let mut runtime = HistoryRuntime::open(directory.clone()).expect("open runtime");
+        runtime
+            .apply_mutation(mutation(
+                vec![text_item("shutdown-1", "2026-07-01T00:00:00.000Z")],
+                CapacityPolicy::default(),
+            ))
+            .expect("seed clip");
+
+        assert!(runtime
+            .prepare_clean_shutdown()
+            .expect("prepare clean shutdown"));
+        // 连接已显式关闭并丢弃：退出窗口期内任何后续读写/FTS 合并都不得再写入磁盘。
+        assert!(runtime.with_connection(|_| Ok(())).is_err());
+        assert!(!runtime
+            .maybe_merge_fts_index()
+            .expect("fts merge after shutdown is no-op"));
+        assert!(!runtime
+            .prepare_clean_shutdown()
+            .expect("second shutdown call is idempotent"));
+
+        // 不 drop 旧 runtime 也应能立刻以干净快速通道重新打开，证明句柄与 WAL/SHM 已释放。
+        let reopened =
+            HistoryRuntime::open(directory.clone()).expect("reopen while old runtime still alive");
+        assert!(matches!(
+            reopened.startup_verification_state(),
+            StartupVerificationState::PendingBackground { .. }
+        ));
+
+        drop(reopened);
+        drop(runtime);
+        let _ = fs::remove_dir_all(&directory);
     }
 }

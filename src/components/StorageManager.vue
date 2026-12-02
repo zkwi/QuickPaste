@@ -240,6 +240,8 @@ function requestRefresh(event: Event) {
       aria-describedby="storage-restore-description"
       @compositionstart="restoreComposing = true"
       @compositionend="restoreComposing = false"
+      @compositioncancel="restoreComposing = false"
+      @blur.capture="restoreComposing = false"
     >
       <div>
         <h3 id="storage-restore-title">{{ t('storageRestorePreparedTitle') }}</h3>

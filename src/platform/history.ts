@@ -192,7 +192,7 @@ function isSafeUnsignedInteger(value: unknown): value is number {
   return Number.isSafeInteger(value) && (value as number) >= 0
 }
 
-const CURRENT_HISTORY_SCHEMA_VERSION = 13
+const CURRENT_HISTORY_SCHEMA_VERSION = 14
 
 function parseCapacityPolicy(value: unknown): CapacityPolicy | null {
   if (!isRecord(value)
@@ -828,6 +828,23 @@ function samePolicy(left: CapacityPolicy, right: CapacityPolicy): boolean {
     && left.retentionDays === right.retentionDays
 }
 
+function hasPendingChanges(
+  confirmedItems: ClipboardItem[],
+  confirmedPolicy: CapacityPolicy,
+  targetItems: ClipboardItem[],
+  targetPolicy: CapacityPolicy,
+): boolean {
+  if (!samePolicy(confirmedPolicy, targetPolicy)) return true
+  const confirmedById = new Map(confirmedItems.map((item) => [item.id, item]))
+  const seenTargetIds = new Set<string>()
+  for (const item of targetItems) {
+    seenTargetIds.add(item.id)
+    const previous = confirmedById.get(item.id)
+    if (!previous || !sameItem(previous, item)) return true
+  }
+  return seenTargetIds.size !== confirmedById.size
+}
+
 function createMutation(
   confirmedItems: ClipboardItem[],
   confirmedPolicy: CapacityPolicy,
@@ -917,7 +934,7 @@ export function createIncrementalHistoryPersistence(
   }
 
   const updateDirty = () => {
-    dirty = createMutation(confirmedItems, confirmedPolicy, targetItems, targetPolicy) !== null
+    dirty = hasPendingChanges(confirmedItems, confirmedPolicy, targetItems, targetPolicy)
   }
 
   const armSaveTimer = () => {

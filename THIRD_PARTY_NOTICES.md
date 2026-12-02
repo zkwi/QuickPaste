@@ -4,9 +4,9 @@ QuickPaste 自身当前为 `UNLICENSED`、保留全部权利；下列许可证�
 
 Windows x64 安装包随附以下完整、锁文件驱动的第三方清单和许可证原文：
 
-- [npm production 依赖](THIRD_PARTY_LICENSES_NPM.md)：28 个包；`package-lock.json` SHA-256 `D7E908454992E0A4285EEC2139446458E0B595BFA15E9B0FE86F0C6B6CD7DA8C`。
-- [Rust Windows normal/build 依赖](THIRD_PARTY_LICENSES_RUST.md)：324 个第三方 crate；`src-tauri/Cargo.lock` SHA-256 `7891B4A08B8C14BDB51C59691B5EB585F44F281F17CFBFDE41A4CCEFC6446342`。
-- [原生安装与数据库组件](THIRD_PARTY_LICENSES_NATIVE.md)：NSIS 3.11（含 LZMA special exception）和 bundled SQLite 3.54.1 public-domain blessing。
+- [npm production 依赖](THIRD_PARTY_LICENSES_NPM.md)：28 个包；`package-lock.json` SHA-256 `8E88FD8A805A9E5D8A48AA0FE72F2CA50201E112E7B52F75C15FFA5C682B429B`。
+- [Rust Windows normal/build 依赖](THIRD_PARTY_LICENSES_RUST.md)：324 个第三方 crate；`src-tauri/Cargo.lock` SHA-256 `1C8FA771F454E5398684E30D4A1B7AB22B671D97D67C2C7DDAB8BEAA202FAA11`。
+- [原生安装与数据库组件](THIRD_PARTY_LICENSES_NATIVE.md)：NSIS 3.13（含 LZMA special exception）和 bundled SQLite 3.54.1 public-domain blessing。
 
 常规质量门禁会把以上组件表与 npm production dependency closure、Windows Cargo normal/build 图、两个锁文件哈希和 Tauri bundle resources 逐项核对；依赖变化而声明未更新时构建检查会失败。
 

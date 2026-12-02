@@ -1,3 +1,9 @@
+<script lang="ts">
+const graphemeSegmenter = typeof Intl.Segmenter === 'function'
+  ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+  : null
+</script>
+
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 
@@ -8,9 +14,6 @@ const props = defineProps<{
 }>()
 
 const iconFailed = ref(false)
-const graphemeSegmenter = typeof Intl.Segmenter === 'function'
-  ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
-  : null
 
 const showIcon = computed(() => Boolean(props.icon?.trim()) && !iconFailed.value)
 const fallbackInitial = computed(() => {
@@ -21,7 +24,10 @@ const fallbackInitial = computed(() => {
   return grapheme?.toLocaleUpperCase() ?? '?'
 })
 const fallbackStyle = computed(() => props.fallbackColor
-  ? { '--source-app-icon-fallback-color': props.fallbackColor }
+  ? {
+      '--source-app-icon-fallback-color': props.fallbackColor,
+      '--source-app-icon-fallback-text': '#fff',
+    }
   : undefined)
 
 watch(
@@ -75,7 +81,7 @@ watch(
 .source-app-icon-fallback {
   display: inline-grid;
   place-items: center;
-  color: #fff;
+  color: var(--source-app-icon-fallback-text, var(--on-brand, #fff));
   background: var(--source-app-icon-fallback-color, var(--brand, #4d6fce));
   font-size: calc(var(--source-app-icon-size, 12px) * 0.58);
   font-weight: 750;

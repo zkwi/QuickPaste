@@ -155,7 +155,11 @@ describe('quick panel high-frequency interaction', () => {
 
     dispatchKey(search.element, 'Enter')
     await wrapper.vm.$nextTick()
-    expect(wrapper.get('[data-testid="source-filter-chip"]').text()).toContain('微信')
+    const sourceChip = wrapper.get('[data-testid="source-filter-chip"]')
+    expect(sourceChip.text()).toContain('微信')
+    expect(sourceChip.attributes('title')).toBe('@微信')
+    expect(sourceChip.get('.search-mode-chip-label').text()).toBe('@微信')
+    expect(sourceChip.find('button').exists()).toBe(true)
     expect(wrapper.findAll('[data-clip-id]').map((row) => row.attributes('data-clip-id')))
       .toEqual(['snippet-wechat', 'ordinary-wechat'])
 
@@ -1560,5 +1564,354 @@ describe('quick panel high-frequency interaction', () => {
     expect(wrapper.find('[data-manager-clip-id="clip-2"]').exists()).toBe(false)
     expect(wrapper.get('[data-manager-clip-id="clip-6"]').attributes('aria-current')).toBe('true')
     expect(document.activeElement).toBe(wrapper.get('[data-testid="manager-pin-clip-6"]').element)
+  })
+
+  it('restores quick list scroll position and scrolls selected row into view when closing preview from search', async () => {
+    const search = wrapper.get('[data-testid="search-input"]')
+    ;(search.element as HTMLElement).focus()
+    dispatchKey(search.element, 'ArrowDown')
+    dispatchKey(search.element, 'ArrowDown')
+    await wrapper.vm.$nextTick()
+
+    const list = wrapper.get('.clip-list').element as HTMLElement
+    list.scrollTop = 240
+    dispatchKey(search.element, ' ')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="preview-panel"]').exists()).toBe(true)
+
+    const scrollSpy = vi.spyOn(HTMLElement.prototype, 'scrollIntoView').mockImplementation(() => undefined)
+    try {
+      dispatchKey(document.activeElement ?? document.body, 'Escape')
+      await flushPromises()
+
+      expect(wrapper.find('[data-testid="preview-panel"]').exists()).toBe(false)
+      expect((wrapper.get('.clip-list').element as HTMLElement).scrollTop).toBe(240)
+      expect(scrollSpy).toHaveBeenCalledWith({ block: 'nearest' })
+      expect(document.activeElement).toBe(wrapper.get('[data-testid="search-input"]').element)
+    } finally {
+      scrollSpy.mockRestore()
+    }
+  })
+
+  it('focuses and selects quick search on Ctrl+F and blocks direct paste shortcuts while preview is open', async () => {
+    const search = wrapper.get<HTMLInputElement>('[data-testid="search-input"]')
+    await search.setValue('周会')
+    const rowPrimary = wrapper.get('[data-clip-id="clip-1"] .clip-primary').element as HTMLElement
+    rowPrimary.focus()
+
+    const ctrlF = dispatchKey(rowPrimary, 'f', { ctrlKey: true })
+    await wrapper.vm.$nextTick()
+    expect(ctrlF.defaultPrevented).toBe(true)
+    expect(document.activeElement).toBe(search.element)
+    expect(search.element.selectionStart).toBe(0)
+    expect(search.element.selectionEnd).toBe('周会'.length)
+
+    await wrapper.get('[data-testid="preview-clip-clip-1"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="preview-panel"]').exists()).toBe(true)
+
+    dispatchKey(document.activeElement ?? document.body, '1', { altKey: true })
+    dispatchKey(document.activeElement ?? document.body, '1', { ctrlKey: true })
+    await flushPromises()
+    expect(clipboardMocks.pasteText).not.toHaveBeenCalled()
+  })
+
+  it('accepts @ source suggestions with Tab and dismisses only @fragment on Escape before clearing filters', async () => {
+    wrapper.unmount()
+    const copiedAt = '2026-07-21T00:00:00.000Z'
+    localStorage.setItem('mypaste-demo-items-v1', JSON.stringify([
+      {
+        id: 'wechat', kind: 'text', title: '微信开票', content: '开票信息', sourceApp: '微信',
+        copiedAt, pinned: false, searchTerms: [], formats: ['text'],
+      },
+      {
+        id: 'feishu', kind: 'text', title: '飞书开票', content: '开票文档', sourceApp: '飞书',
+        copiedAt, pinned: false, searchTerms: [], formats: ['text'],
+      },
+    ]))
+    wrapper = mount(App, { attachTo: document.body })
+    const search = wrapper.get<HTMLInputElement>('[data-testid="search-input"]')
+
+    await wrapper.get('[data-testid="filter-text"]').trigger('click')
+    await search.setValue('@微 开票')
+    expect(wrapper.find('[data-testid="source-suggestions"]').exists()).toBe(true)
+
+    const escape = dispatchKey(search.element, 'Escape')
+    await wrapper.vm.$nextTick()
+    expect(escape.defaultPrevented).toBe(true)
+    expect(search.element.value).toBe('开票')
+    expect(wrapper.find('[data-testid="source-suggestions"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="filter-text"]').classes()).toContain('active')
+
+    await search.setValue('@微')
+    const tab = dispatchKey(search.element, 'Tab')
+    await wrapper.vm.$nextTick()
+    expect(tab.defaultPrevented).toBe(true)
+    expect(wrapper.get('[data-testid="source-filter-chip"]').text()).toContain('微信')
+    expect(wrapper.findAll('[data-clip-id]').map((row) => row.attributes('data-clip-id'))).toEqual(['wechat'])
+  })
+
+  it('supports Ctrl+Z undo during the delete window without stealing text-input undo', async () => {
+    const search = wrapper.get<HTMLInputElement>('[data-testid="search-input"]')
+    search.element.focus()
+
+    dispatchKey(search.element, 'Delete')
+    await wrapper.vm.$nextTick()
+    expect(wrapper.find('[data-clip-id="clip-1"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="undo-delete"]').exists()).toBe(true)
+
+    const undoEvent = dispatchKey(search.element, 'z', { ctrlKey: true })
+    await wrapper.vm.$nextTick()
+    expect(undoEvent.defaultPrevented).toBe(true)
+    expect(wrapper.find('[data-clip-id="clip-1"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="undo-delete"]').exists()).toBe(false)
+
+    await search.setValue('周会')
+    const rowPrimary = wrapper.get('[data-clip-id="clip-1"] .clip-primary').element as HTMLElement
+    rowPrimary.focus()
+    dispatchKey(rowPrimary, 'Delete')
+    await wrapper.vm.$nextTick()
+    expect(wrapper.find('[data-testid="undo-delete"]').exists()).toBe(true)
+
+    search.element.focus()
+    const nativeInputUndo = dispatchKey(search.element, 'z', { ctrlKey: true })
+    await wrapper.vm.$nextTick()
+    expect(nativeInputUndo.defaultPrevented).toBe(false)
+    expect(wrapper.find('[data-testid="undo-delete"]').exists()).toBe(true)
+  })
+
+  it('positions hover preview at top for bottom-half rows, supports code/link/file overflow, and clears on keyboard context menu', async () => {
+    wrapper.unmount()
+    vi.useFakeTimers()
+    const copiedAt = '2026-07-24T03:00:00.000Z'
+    localStorage.setItem('mypaste-demo-items-v1', JSON.stringify([
+      {
+        id: 'code-clip', kind: 'code', title: '代码片段', content: 'const answer = 42;\nconsole.log(answer);',
+        sourceApp: 'VS Code', copiedAt, pinned: false, searchTerms: [], formats: ['text'],
+      },
+      {
+        id: 'link-clip', kind: 'link', title: '超长文档链接', content: 'https://example.com/docs/quickpaste/very/long/path',
+        sourceApp: 'Chrome', copiedAt, pinned: false, searchTerms: [], formats: ['text'],
+      },
+      {
+        id: 'file-clip', kind: 'file', title: '交付清单.zip 等 2 个文件', content: '交付清单.zip',
+        sourceApp: '资源管理器', copiedAt, pinned: false, searchTerms: [], formats: ['files'],
+        files: [
+          { path: 'C:\\Work\\交付清单.zip', name: '交付清单.zip', directory: false, exists: true },
+          { path: 'C:\\Work\\说明.md', name: '说明.md', directory: false, exists: true },
+        ],
+      },
+    ]))
+    wrapper = mount(App, { attachTo: document.body })
+
+    const stage = wrapper.get('.content-stage').element as HTMLElement
+    vi.spyOn(stage, 'getBoundingClientRect').mockReturnValue({
+      top: 0, bottom: 300, left: 0, right: 400, width: 400, height: 300, x: 0, y: 0, toJSON: () => ({}),
+    })
+
+    const codeRow = wrapper.get('[data-clip-id="code-clip"]')
+    markTextAsTruncated(codeRow)
+    vi.spyOn(codeRow.element, 'getBoundingClientRect').mockReturnValue({
+      top: 220, bottom: 260, left: 0, right: 400, width: 400, height: 40, x: 0, y: 220, toJSON: () => ({}),
+    })
+    await codeRow.trigger('mouseenter')
+    await vi.advanceTimersByTimeAsync(400)
+    await wrapper.vm.$nextTick()
+
+    const codePreview = wrapper.get('[data-testid="clip-hover-preview"]')
+    expect(codePreview.classes()).toContain('is-top')
+    expect(codePreview.classes()).toContain('is-code')
+    expect(codePreview.get('[data-testid="clip-hover-preview-text"]').text()).toContain('const answer = 42;')
+
+    // Opening the context menu via keyboard clears hover preview immediately.
+    const codePrimary = codeRow.get('.clip-primary').element as HTMLElement
+    codePrimary.focus()
+    dispatchKey(codePrimary, 'ContextMenu')
+    await wrapper.vm.$nextTick()
+    expect(wrapper.find('[data-testid="clip-context-menu"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="clip-hover-preview"]').exists()).toBe(false)
+    dispatchKey(document.activeElement ?? document.body, 'Escape')
+    await wrapper.vm.$nextTick()
+
+    const linkRow = wrapper.get('[data-clip-id="link-clip"]')
+    markTextAsTruncated(linkRow)
+    vi.spyOn(linkRow.element, 'getBoundingClientRect').mockReturnValue({
+      top: 20, bottom: 60, left: 0, right: 400, width: 400, height: 40, x: 0, y: 20, toJSON: () => ({}),
+    })
+    await linkRow.trigger('mouseenter')
+    await vi.advanceTimersByTimeAsync(400)
+    await wrapper.vm.$nextTick()
+    const linkPreview = wrapper.get('[data-testid="clip-hover-preview"]')
+    expect(linkPreview.classes()).not.toContain('is-top')
+    expect(linkPreview.get('[data-testid="clip-hover-preview-text"]').text()).toContain('https://example.com/docs/quickpaste')
+
+    const fileRow = wrapper.get('[data-clip-id="file-clip"]')
+    markTextAsTruncated(fileRow)
+    await fileRow.trigger('mouseenter')
+    await vi.advanceTimersByTimeAsync(400)
+    await wrapper.vm.$nextTick()
+    expect(wrapper.get('[data-testid="clip-hover-preview-text"]').text()).toContain('C:\\Work\\交付清单.zip')
+  })
+
+  it('reveals direct-paste badges while Alt or Ctrl is held and marks single-click paste pointer state', async () => {
+    const panel = wrapper.get('.quick-panel')
+    expect(panel.classes()).not.toContain('show-direct-shortcuts')
+    expect(panel.classes()).not.toContain('is-single-click-paste')
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Alt', altKey: true }))
+    await wrapper.vm.$nextTick()
+    expect(panel.classes()).toContain('show-direct-shortcuts')
+
+    window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Alt', altKey: false }))
+    await wrapper.vm.$nextTick()
+    expect(panel.classes()).not.toContain('show-direct-shortcuts')
+
+    await wrapper.get('[data-testid="open-settings"]').trigger('click')
+    await wrapper.get('[data-testid="settings-single-click-paste"]').setValue(true)
+    await wrapper.get('.back-button').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.quick-panel').classes()).toContain('is-single-click-paste')
+  })
+
+  it('provides type-specific quick actions in ClipPreview and tooltips in LibraryManager', async () => {
+    wrapper.unmount()
+    const copiedAt = '2026-07-24T03:00:00.000Z'
+    localStorage.setItem('mypaste-demo-items-v1', JSON.stringify([
+      {
+        id: 'link-item', kind: 'link', title: '文档链接', content: 'https://example.com/guide',
+        sourceApp: 'Edge', copiedAt, pinned: false, searchTerms: [], formats: ['text'],
+      },
+      {
+        id: 'file-item', kind: 'file', title: '报告.pdf', content: '报告.pdf',
+        sourceApp: '资源管理器', copiedAt, pinned: false, searchTerms: [], formats: ['files'],
+        files: [{ path: 'C:\\Docs\\报告.pdf', name: '报告.pdf', directory: false, exists: true }],
+      },
+      {
+        id: 'image-item', kind: 'image', title: '截图', content: '', imageUrl: 'data:image/png;base64,AAAA',
+        sourceApp: '截图工具', copiedAt, pinned: false, searchTerms: [], formats: ['image'],
+      },
+    ]))
+    wrapper = mount(App, { attachTo: document.body })
+
+    await wrapper.get('[data-testid="preview-clip-link-item"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="preview-open-link"]').trigger('click')
+    await flushPromises()
+    expect(systemMocks.openExternalLink).toHaveBeenCalledWith('https://example.com/guide')
+    await wrapper.get('[data-testid="close-preview"]').trigger('click')
+    await flushPromises()
+
+    await wrapper.get('[data-testid="preview-clip-file-item"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="preview-reveal-file"]').trigger('click')
+    await flushPromises()
+    expect(systemMocks.revealFilePath).toHaveBeenCalledWith('C:\\Docs\\报告.pdf')
+    await wrapper.get('[data-testid="close-preview"]').trigger('click')
+    await flushPromises()
+
+    await wrapper.get('[data-testid="preview-clip-image-item"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="preview-save-image"]').trigger('click')
+    await flushPromises()
+    expect(systemMocks.saveClipboardImage).toHaveBeenCalledWith('data:image/png;base64,AAAA')
+    await wrapper.get('[data-testid="close-preview"]').trigger('click')
+    await flushPromises()
+
+    await wrapper.get('[data-testid="open-library"]').trigger('click')
+    await wrapper.vm.$nextTick()
+    expect(wrapper.get('.manager-theme').attributes('title')).toBeTruthy()
+    expect(wrapper.get('[data-testid="window-toggle-maximize"]').attributes('title')).toBeTruthy()
+    expect(wrapper.get('[data-testid="manager-pin-link-item"]').attributes('title')).toBeTruthy()
+    expect(wrapper.get('[data-testid="manager-delete-link-item"]').attributes('title')).toBeTruthy()
+  })
+
+  it('guards keyCode 229 IME frames, sensitive-apps modal IME, and quick-panel permanent snippet delete focus', async () => {
+    wrapper.unmount()
+    const copiedAt = '2026-07-24T03:00:00.000Z'
+    localStorage.setItem('mypaste-demo-items-v1', JSON.stringify([
+      {
+        id: 'perm-1', kind: 'text', title: '永久片段一', content: 'snippet 1', sourceApp: 'QuickPaste',
+        copiedAt, pinned: false, permanent: true, searchTerms: [], formats: ['text'],
+      },
+      {
+        id: 'normal-2', kind: 'text', title: '普通记录二', content: 'normal 2', sourceApp: 'Notepad',
+        copiedAt, pinned: false, searchTerms: [], formats: ['text'],
+      },
+    ]))
+    wrapper = mount(App, { attachTo: document.body })
+
+    // keyCode 229 IME boundary frame must not trigger paste.
+    const search = wrapper.get<HTMLInputElement>('[data-testid="search-input"]')
+    search.element.focus()
+    const ime229 = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+    Object.defineProperty(ime229, 'keyCode', { value: 229 })
+    search.element.dispatchEvent(ime229)
+    await flushPromises()
+    expect(clipboardMocks.pasteText).not.toHaveBeenCalled()
+
+    // Deleting a permanent snippet from QuickPanel restores QuickPanel focus after confirm.
+    const permRowPrimary = wrapper.get('[data-clip-id="perm-1"] .clip-primary').element as HTMLElement
+    permRowPrimary.focus()
+    dispatchKey(permRowPrimary, 'Delete')
+    await wrapper.vm.$nextTick()
+    expect(wrapper.find('[data-testid="manager-permanent-delete-confirmation"]').exists()).toBe(true)
+
+    await wrapper.get('[data-testid="manager-confirm-delete-permanent"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-clip-id="perm-1"]').exists()).toBe(false)
+    expect(document.activeElement).toBe(wrapper.get('[data-clip-id="normal-2"] .clip-primary').element)
+
+    // Sensitive-apps modal input guards IME composition and resets on compositioncancel/blur.
+    await wrapper.get('[data-testid="open-settings"]').trigger('click')
+    await wrapper.get('[data-testid="open-sensitive-apps"]').trigger('click')
+    const input = wrapper.get<HTMLInputElement>('[data-testid="sensitive-app-input"]')
+    await input.setValue('KeePassXC')
+    await input.trigger('compositionstart')
+    await wrapper.get('.sensitive-app-form').trigger('submit')
+    dispatchKey(input.element, 'Escape')
+    await wrapper.vm.$nextTick()
+    expect(wrapper.find('[data-testid="sensitive-apps-dialog"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="sensitive-apps-dialog"]').text()).not.toContain('KeePassXC')
+
+    await input.trigger('compositioncancel')
+    await wrapper.get('.sensitive-app-form').trigger('submit')
+    await wrapper.vm.$nextTick()
+    expect(wrapper.get('[data-testid="sensitive-apps-dialog"]').text()).toContain('KeePassXC')
+  })
+
+  it('shows quick-panel pinned/permanent indicators, highlights pinned manager buttons, and styles urgent toasts', async () => {
+    wrapper.unmount()
+    const copiedAt = '2026-07-24T03:00:00.000Z'
+    localStorage.setItem('mypaste-demo-items-v1', JSON.stringify([
+      {
+        id: 'pinned-clip', kind: 'text', title: '固定条', content: 'pinned', sourceApp: 'Notes',
+        copiedAt, pinned: true, searchTerms: [], formats: ['text'],
+      },
+      {
+        id: 'permanent-clip', kind: 'text', title: '永久条', content: 'permanent', sourceApp: 'QuickPaste',
+        copiedAt, pinned: false, permanent: true, searchTerms: [], formats: ['text'],
+      },
+    ]))
+    wrapper = mount(App, { attachTo: document.body })
+
+    expect(wrapper.find('[data-testid="quick-pinned-indicator-pinned-clip"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="quick-permanent-indicator-permanent-clip"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="quick-pinned-indicator-permanent-clip"]').exists()).toBe(false)
+
+    clipboardMocks.copyText.mockResolvedValueOnce(false)
+    const search = wrapper.get('[data-testid="search-input"]')
+    ;(search.element as HTMLElement).focus()
+    dispatchKey(search.element, 'c', { ctrlKey: true })
+    await flushPromises()
+    const urgentToast = wrapper.get('.feedback-toast')
+    expect(urgentToast.classes()).toContain('is-urgent')
+    expect(urgentToast.attributes('role')).toBe('alert')
+
+    await wrapper.get('[data-testid="open-library"]').trigger('click')
+    await wrapper.vm.$nextTick()
+    expect(wrapper.get('[data-testid="manager-pin-pinned-clip"]').classes()).toContain('active')
+    expect(wrapper.get('[data-testid="manager-pin-permanent-clip"]').classes()).not.toContain('active')
+    expect(wrapper.get('[data-manager-clip-id="permanent-clip"]').classes()).toContain('has-snippet-edit')
+    expect(wrapper.get('[data-testid="manager-edit-snippet-permanent-clip"]').attributes('title')).toBeTruthy()
   })
 })
