@@ -680,11 +680,15 @@ pub async fn install_downloaded_update(
     let installer_path = prepared.installer_path.clone();
     let expected_size = prepared.size;
     let expected_sha256 = prepared.sha256;
+    let app_for_launch = app.clone();
     let install_result = tauri::async_runtime::spawn_blocking(move || {
         verify_downloaded_installer(&installer_path, expected_size, &expected_sha256)
             .map_err(InstallBlockingError::Verification)?;
-        // 校验后立即启动，尽量缩短本地文件被替换的竞态窗口。
-        launch_installer(&installer_path).map_err(InstallBlockingError::Launch)
+        // 先在持有历史库锁期间写入 clean_shutdown 并落盘 WAL，再立即启动安装器，防止静默安装强杀导致快启失效。
+        crate::launch_update_installer_with_clean_shutdown(&app_for_launch, || {
+            launch_installer(&installer_path)
+        })
+        .map_err(InstallBlockingError::Launch)
     })
     .await
     .map_err(|_| "更新安装后台任务异常结束。".to_string())?;

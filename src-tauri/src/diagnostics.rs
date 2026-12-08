@@ -5,14 +5,25 @@ use std::{
 
 thread_local! {
     static CLIPBOARD_FAILURE: Cell<&'static str> = const { Cell::new("unknown") };
+    static CLIPBOARD_FAILURE_FORMAT: Cell<Option<&'static str>> = const { Cell::new(None) };
 }
 
 pub(crate) fn clipboard_failure(reason: &'static str) {
     CLIPBOARD_FAILURE.set(reason);
+    CLIPBOARD_FAILURE_FORMAT.set(None);
+}
+
+pub(crate) fn clipboard_required_format_failure(format: &'static str) {
+    CLIPBOARD_FAILURE.set("required-format-read");
+    CLIPBOARD_FAILURE_FORMAT.set(Some(format));
 }
 
 pub(crate) fn last_clipboard_failure() -> &'static str {
     CLIPBOARD_FAILURE.get()
+}
+
+pub(crate) fn last_clipboard_failure_format() -> Option<&'static str> {
+    CLIPBOARD_FAILURE_FORMAT.get()
 }
 
 // 重试保持原有频率；只限制日志，避免同一故障挤掉其他诊断。
@@ -66,11 +77,18 @@ mod tests {
 
     #[test]
     fn failure_reasons_are_thread_local_and_content_free() {
+        clipboard_required_format_failure("text");
+        assert_eq!(last_clipboard_failure(), "required-format-read");
+        assert_eq!(last_clipboard_failure_format(), Some("text"));
+
         clipboard_failure("sequence-changed");
         assert_eq!(last_clipboard_failure(), "sequence-changed");
+        assert_eq!(last_clipboard_failure_format(), None);
         assert_eq!(
-            std::thread::spawn(last_clipboard_failure).join().unwrap(),
-            "unknown"
+            std::thread::spawn(|| (last_clipboard_failure(), last_clipboard_failure_format()))
+                .join()
+                .unwrap(),
+            ("unknown", None)
         );
     }
 }

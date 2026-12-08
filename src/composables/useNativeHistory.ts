@@ -51,7 +51,7 @@ export function useNativeHistory(options: UseNativeHistoryOptions) {
   const hydratedPayloads = new Map<string, { generation: number; item: LoadedClipboardItem }>()
   const pendingPayloadLoads = new Map<string, { generation: number; promise: Promise<LoadedClipboardItem | null> }>()
   let generation = 0
-  let appliedQueryKey = ''
+  const appliedQueryKey = ref('')
   let refreshQueued = false
   let refreshForced = false
   let searchDebounceTimer: ReturnType<typeof setTimeout> | undefined
@@ -187,7 +187,7 @@ export function useNativeHistory(options: UseNativeHistoryOptions) {
   function applyPageState(page: HistoryPage, queryKey: string) {
     nextCursor.value = page.nextCursor
     totalCount.value = page.totalCount
-    appliedQueryKey = queryKey
+    appliedQueryKey.value = queryKey
   }
 
   async function runQuery(append = false, force = false): Promise<boolean> {
@@ -200,7 +200,7 @@ export function useNativeHistory(options: UseNativeHistoryOptions) {
     if (!descriptor || append && (!cursor || pageLoading.value)) return false
 
     const requestedKey = descriptorQueryKey(descriptor)
-    if (!append && !force && options.historyState.value === 'ready' && requestedKey === appliedQueryKey) return true
+    if (!append && !force && options.historyState.value === 'ready' && requestedKey === appliedQueryKey.value) return true
     const requestGeneration = append ? generation : ++generation
     if (!append) {
       abortActiveQueryWaits()
@@ -257,7 +257,7 @@ export function useNativeHistory(options: UseNativeHistoryOptions) {
     }
     const descriptor = options.currentDescriptor()
     if (!descriptor) return false
-    return descriptorQueryKey(descriptor) !== appliedQueryKey
+    return descriptorQueryKey(descriptor) !== appliedQueryKey.value
   }
 
   async function settlePendingSearch(): Promise<boolean> {
@@ -281,13 +281,13 @@ export function useNativeHistory(options: UseNativeHistoryOptions) {
       }
       const descriptor = options.currentDescriptor()
       if (!descriptor) return true
-      if (descriptorQueryKey(descriptor) === appliedQueryKey) return true
+      if (descriptorQueryKey(descriptor) === appliedQueryKey.value) return true
       const completed = await runQuery(false, false)
       if (!completed) return false
     }
     const descriptor = options.currentDescriptor()
     return Boolean(descriptor
-      && descriptorQueryKey(descriptor) === appliedQueryKey
+      && descriptorQueryKey(descriptor) === appliedQueryKey.value
       && refreshGeneration.value === null)
   }
 
@@ -331,6 +331,7 @@ export function useNativeHistory(options: UseNativeHistoryOptions) {
     pageLoading,
     refreshGeneration,
     searching,
+    appliedQueryKey,
     pendingUpserts,
     invalidateQuery,
     isCurrentGeneration,

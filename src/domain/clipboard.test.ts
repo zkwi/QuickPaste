@@ -2,6 +2,7 @@ import {
   applyClipFilter,
   createClipboardItem,
   clearUnpinnedHistory,
+  formatExactTimestamp,
   formatRelativeTime,
   isValidClipboardItemId,
   limitHistory,
@@ -734,5 +735,17 @@ describe('clipboard model', () => {
       items: [permanent],
       removedCount: 1,
     })
+  })
+
+  it('formats exact local timestamps for zh-CN and en-US and returns empty string for invalid values', () => {
+    const iso = '2026-12-08T07:20:31.000Z'
+    const zh = formatExactTimestamp(iso, 'zh-CN')
+    const en = formatExactTimestamp(iso, 'en-US')
+
+    expect(zh).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/)
+    expect(en).toMatch(/2026/)
+    expect(en).toMatch(/:\d{2}:\d{2}/)
+    expect(formatExactTimestamp('not-a-timestamp', 'zh-CN')).toBe('')
+    expect(formatExactTimestamp('not-a-timestamp', 'en-US')).toBe('')
   })
 })

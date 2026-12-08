@@ -1,5 +1,6 @@
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import App from './App.vue'
+import { formatExactTimestamp } from './domain/clipboard'
 
 const clipboardMocks = vi.hoisted(() => ({
   copyFiles: vi.fn().mockResolvedValue('copied'),
@@ -1913,5 +1914,125 @@ describe('quick panel high-frequency interaction', () => {
     expect(wrapper.get('[data-testid="manager-pin-permanent-clip"]').classes()).not.toContain('active')
     expect(wrapper.get('[data-manager-clip-id="permanent-clip"]').classes()).toContain('has-snippet-edit')
     expect(wrapper.get('[data-testid="manager-edit-snippet-permanent-clip"]').attributes('title')).toBeTruthy()
+  })
+
+  it('dynamically switches direct-paste badges to Ctrl 1..0 when Ctrl is held and restores Alt 1..0', async () => {
+    const badges = () => wrapper.findAll('.quick-number').map((badge) => badge.text())
+    expect(badges()[0]).toBe('Alt 1')
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Control', ctrlKey: true }))
+    await wrapper.vm.$nextTick()
+    expect(wrapper.get('.quick-panel').classes()).toContain('show-direct-shortcuts')
+    expect(badges()[0]).toBe('Ctrl 1')
+
+    window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Control', ctrlKey: false }))
+    await wrapper.vm.$nextTick()
+    expect(wrapper.get('.quick-panel').classes()).not.toContain('show-direct-shortcuts')
+    expect(badges()[0]).toBe('Alt 1')
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Alt', altKey: true }))
+    await wrapper.vm.$nextTick()
+    expect(wrapper.get('.quick-panel').classes()).toContain('show-direct-shortcuts')
+    expect(badges()[0]).toBe('Alt 1')
+  })
+
+  it('cycles quick category filters with Ctrl+Tab / Ctrl+Shift+Tab and guards IME, preview, and library views', async () => {
+    const search = wrapper.get('[data-testid="search-input"]')
+    ;(search.element as HTMLElement).focus()
+
+    // Forward cycle: all -> text -> code
+    expect(dispatchKey(search.element, 'Tab', { ctrlKey: true }).defaultPrevented).toBe(true)
+    await wrapper.vm.$nextTick()
+    expect(wrapper.get('[data-testid="filter-text"]').attributes('aria-pressed')).toBe('true')
+
+    expect(dispatchKey(search.element, 'Tab', { ctrlKey: true }).defaultPrevented).toBe(true)
+    await wrapper.vm.$nextTick()
+    expect(wrapper.get('[data-testid="filter-code"]').attributes('aria-pressed')).toBe('true')
+
+    // Reverse cycle wraps: code -> text -> all -> pinned
+    expect(dispatchKey(search.element, 'Tab', { ctrlKey: true, shiftKey: true }).defaultPrevented).toBe(true)
+    await wrapper.vm.$nextTick()
+    expect(wrapper.get('[data-testid="filter-text"]').attributes('aria-pressed')).toBe('true')
+
+    expect(dispatchKey(search.element, 'Tab', { ctrlKey: true, shiftKey: true }).defaultPrevented).toBe(true)
+    await wrapper.vm.$nextTick()
+    expect(wrapper.get('[data-testid="filter-all"]').attributes('aria-pressed')).toBe('true')
+
+    expect(dispatchKey(search.element, 'Tab', { ctrlKey: true, shiftKey: true }).defaultPrevented).toBe(true)
+    await wrapper.vm.$nextTick()
+    expect(wrapper.get('[data-testid="filter-pinned"]').attributes('aria-pressed')).toBe('true')
+
+    // Ignored during IME composition.
+    expect(dispatchKey(search.element, 'Tab', { ctrlKey: true, isComposing: true }).defaultPrevented).toBe(false)
+    await wrapper.vm.$nextTick()
+    expect(wrapper.get('[data-testid="filter-pinned"]').attributes('aria-pressed')).toBe('true')
+
+    // Ignored while preview is open.
+    await wrapper.get('[data-testid="filter-all"]').trigger('click')
+    await wrapper.vm.$nextTick()
+    await wrapper.get('.row-actions button').trigger('click')
+    await wrapper.vm.$nextTick()
+    expect(dispatchKey(document.body, 'Tab', { ctrlKey: true }).defaultPrevented).toBe(false)
+    dispatchKey(document.body, 'Escape')
+    await wrapper.vm.$nextTick()
+
+    // Search help documents Ctrl+Tab.
+    await wrapper.get('[data-testid="search-help-toggle"]').trigger('click')
+    expect(wrapper.get('[data-testid="quick-search-help"]').text()).toContain('Ctrl+Tab')
+    await wrapper.get('[data-testid="search-help-toggle"]').trigger('click')
+
+    // Ignored in library view.
+    await wrapper.get('[data-testid="open-library"]').trigger('click')
+    await wrapper.vm.$nextTick()
+    expect(dispatchKey(document.body, 'Tab', { ctrlKey: true }).defaultPrevented).toBe(false)
+  })
+
+  it('distinguishes empty category state from no-results, shows filter result count, exact timestamp titles, and checked manager rows', async () => {
+    wrapper.unmount()
+    const copiedAt = '2026-07-24T03:20:31.000Z'
+    localStorage.setItem('mypaste-demo-items-v1', JSON.stringify([
+      {
+        id: 'only-text', kind: 'text', title: '单条文本', content: 'hello world', sourceApp: 'Notes',
+        copiedAt, pinned: false, searchTerms: [], formats: ['text'],
+      },
+    ]))
+    wrapper = mount(App, { attachTo: document.body })
+
+    // Unfiltered all hides quick-filter-count; quick timestamp exposes exact title.
+    expect(wrapper.find('[data-testid="quick-filter-count"]').exists()).toBe(false)
+    expect(wrapper.get('[data-clip-id="only-text"] .clip-time').attributes('title'))
+      .toBe(formatExactTimestamp(copiedAt, 'zh-CN'))
+
+    // Non-all filter shows quick-filter-count and empty-category state when empty.
+    await wrapper.get('[data-testid="filter-pinned"]').trigger('click')
+    await wrapper.vm.$nextTick()
+    expect(wrapper.get('[data-testid="quick-filter-count"]').text()).toBe('0 条')
+    expect(wrapper.find('[data-testid="empty-category"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="no-results"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="empty-category"]').text()).toContain('还没有固定的内容')
+
+    // Clicking "查看全部" returns to all clips.
+    await wrapper.get('[data-testid="empty-category"] button').trigger('click')
+    await wrapper.vm.$nextTick()
+    expect(wrapper.get('[data-testid="filter-all"]').attributes('aria-pressed')).toBe('true')
+    expect(wrapper.find('[data-clip-id="only-text"]').exists()).toBe(true)
+
+    // Searching an unmatched term falls into no-results (not empty-category) and shows count 0.
+    await wrapper.get('[data-testid="search-input"]').setValue('zzz-no-match')
+    await wrapper.vm.$nextTick()
+    expect(wrapper.get('[data-testid="quick-filter-count"]').text()).toBe('0 条')
+    expect(wrapper.find('[data-testid="no-results"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="empty-category"]').exists()).toBe(false)
+
+    // Library manager timestamp carries exact title and checked row gets .is-checked class.
+    await wrapper.get('[data-testid="open-library"]').trigger('click')
+    await wrapper.vm.$nextTick()
+    expect(wrapper.get('[data-manager-clip-id="only-text"] .manager-time').attributes('title'))
+      .toBe(formatExactTimestamp(copiedAt, 'zh-CN'))
+    expect(wrapper.get('[data-manager-clip-id="only-text"]').classes()).not.toContain('is-checked')
+
+    await wrapper.get('[data-testid="manager-select-only-text"]').trigger('change')
+    await wrapper.vm.$nextTick()
+    expect(wrapper.get('[data-manager-clip-id="only-text"]').classes()).toContain('is-checked')
   })
 })

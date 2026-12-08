@@ -393,6 +393,37 @@ describe('native clipboard history storage', () => {
     expect(page?.items[0].searchTerms).toEqual([])
   })
 
+  it('strictly parses optional globalCounts on history pages and rejects invalid shapes', async () => {
+    const validInvoke: HistoryInvoke = vi.fn().mockResolvedValue({
+      items: [{ ...nativeSummary, searchTerms: [] }],
+      nextCursor,
+      totalCount: 8,
+      globalCounts: { all: 20, pinned: 4, image: 5 },
+    })
+    await expect(queryNativeHistory(nativeQuery, validInvoke)).resolves.toMatchObject({
+      totalCount: 8,
+      globalCounts: { all: 20, pinned: 4, image: 5 },
+    })
+
+    const malformedCases = [
+      { all: 20, pinned: 4 },
+      { all: 20, pinned: 4, image: 5, extra: 1 },
+      { all: -1, pinned: 0, image: 0 },
+      { all: 10.5, pinned: 0, image: 0 },
+      { all: 10, pinned: 11, image: 0 },
+      { all: 10, pinned: 0, image: 11 },
+      { all: 7, pinned: 2, image: 1 }, // totalCount (8) > globalCounts.all (7)
+    ]
+    for (const globalCounts of malformedCases) {
+      const badInvoke: HistoryInvoke = vi.fn().mockResolvedValue({
+        items: [{ ...nativeSummary, searchTerms: [] }],
+        totalCount: 8,
+        globalCounts,
+      })
+      await expect(queryNativeHistory(nativeQuery, badInvoke)).resolves.toBeNull()
+    }
+  })
+
   it('preserves a validated cached application icon in native summaries', async () => {
     const sourceAppIcon = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M/wHwAF/gL+3voZ8QAAAABJRU5ErkJggg=='
     const invoke: HistoryInvoke = vi.fn().mockResolvedValue({

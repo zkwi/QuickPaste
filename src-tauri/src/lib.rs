@@ -15,8 +15,8 @@ pub mod history_benchmark {
     use rusqlite::Connection;
 
     pub use crate::history::{
-        CapacityPolicy, ClipboardFile, ClipboardFormat, CollectionScope, HistoryItem,
-        HistoryMutation, HistoryPage, HistoryQuery,
+        CapacityPolicy, ClipboardFile, ClipboardFormat, CollectionScope, HistoryGlobalCounts,
+        HistoryItem, HistoryMutation, HistoryPage, HistoryQuery,
     };
 
     pub fn initialize(connection: &mut Connection) -> Result<(), String> {
@@ -78,7 +78,7 @@ const CAPTURE_AVAILABILITY_EVENT: &str = "capture://availability-changed";
 const QUIT_REQUESTED_EVENT: &str = "app://quit-requested";
 const UPDATE_CHECK_REQUESTED_EVENT: &str = "update://check-requested";
 const APP_ICON_SIZE: u32 = 64;
-const APP_ICON_CACHE_CAPACITY: usize = 96;
+const APP_ICON_CACHE_CAPACITY: usize = 256;
 const DEFAULT_GLOBAL_SHORTCUT: &str = "Ctrl+Shift+V";
 const ELEVATED_HELPER_REQUEST_TTL_MS: u64 = 30_000;
 const ELEVATED_HELPER_WAIT_TIMEOUT_MS: u32 = 32_000;
@@ -561,6 +561,51 @@ fn choose_popup_anchor(
     caret
         .filter(|rect| rect.is_valid_caret())
         .or_else(|| pointer.map(ScreenRect::from_point))
+}
+
+fn center_window_in_work_area(size: ScreenSize, work_area: ScreenRect) -> ScreenPoint {
+    ScreenPoint::new(
+        work_area.left + ((work_area.right - work_area.left - size.width).max(0) / 2),
+        work_area.top + ((work_area.bottom - work_area.top - size.height).max(0) / 2),
+    )
+}
+
+fn resolve_window_anchor_and_monitor_point(
+    mode: WindowMode,
+    preferred_anchor: Option<ScreenRect>,
+    pointer: Option<ScreenPoint>,
+    preferred_monitor_hint: Option<ScreenPoint>,
+) -> (Option<ScreenRect>, Option<ScreenPoint>) {
+    let anchor = preferred_anchor.or_else(|| pointer.map(ScreenRect::from_point));
+    let monitor_point = match mode {
+        WindowMode::Quick => anchor.map(|rect| anchor_monitor_point(rect, preferred_monitor_hint)),
+        WindowMode::Library => pointer,
+    };
+    (anchor, monitor_point)
+}
+
+fn resolve_window_layout(
+    mode: WindowMode,
+    anchor: Option<ScreenRect>,
+    work_area: ScreenRect,
+    scale: f64,
+) -> (ScreenSize, Option<ScreenSize>, ScreenPoint) {
+    let desired = match (mode, anchor) {
+        (WindowMode::Quick, Some(anchor)) => choose_quick_panel_size_dip(anchor, work_area, scale),
+        (WindowMode::Quick, None) => window_size_dip(WindowMode::Quick),
+        (WindowMode::Library, _) => window_size_dip(WindowMode::Library),
+    };
+    let size = fit_window_size_to_work_area(desired, work_area, scale);
+    let minimum_size = window_min_size_native(mode, work_area, scale);
+    let position = match (mode, anchor) {
+        (WindowMode::Quick, Some(anchor)) => {
+            place_quick_panel_window(anchor, size, work_area, scale)
+        }
+        (WindowMode::Quick, None) | (WindowMode::Library, _) => {
+            center_window_in_work_area(size, work_area)
+        }
+    };
+    (size, minimum_size, position)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2401,30 +2446,27 @@ fn set_window_mode_internal(
         .get_webview_window("main")
         .ok_or_else(|| "找不到主窗口".to_owned())?;
     let pointer = if mode == WindowMode::Library || preferred_anchor.is_none() {
-        let cursor = app
-            .cursor_position()
+        app.cursor_position()
             .or_else(|_| window.cursor_position())
-            .map_err(|error| error.to_string())?;
-        Some(ScreenPoint::new(
-            cursor.x.round() as i32,
-            cursor.y.round() as i32,
-        ))
+            .ok()
+            .map(|cursor| ScreenPoint::new(cursor.x.round() as i32, cursor.y.round() as i32))
     } else {
         None
     };
-    let anchor = preferred_anchor
-        .or_else(|| pointer.map(ScreenRect::from_point))
-        .ok_or_else(|| "无法读取快捷面板定位锚点".to_owned())?;
-    let monitor_point = if mode == WindowMode::Quick {
-        anchor_monitor_point(anchor, preferred_monitor_hint)
-    } else {
-        pointer.ok_or_else(|| "无法读取窗口所在显示器".to_owned())?
-    };
-    let monitor = app
-        .monitor_from_point(monitor_point.x as f64, monitor_point.y as f64)
-        .map_err(|error| error.to_string())?
-        .or(app.primary_monitor().map_err(|error| error.to_string())?)
-        .ok_or_else(|| "找不到可用显示器".to_owned())?;
+    let (anchor, monitor_point) = resolve_window_anchor_and_monitor_point(
+        mode,
+        preferred_anchor,
+        pointer,
+        preferred_monitor_hint,
+    );
+    let monitor = match monitor_point {
+        Some(point) => app
+            .monitor_from_point(point.x as f64, point.y as f64)
+            .map_err(|error| error.to_string())?
+            .or(app.primary_monitor().map_err(|error| error.to_string())?),
+        None => app.primary_monitor().map_err(|error| error.to_string())?,
+    }
+    .ok_or_else(|| "找不到可用显示器".to_owned())?;
     let work = monitor.work_area();
     let scale = monitor.scale_factor();
     let margin = (16.0 * scale).round() as i32;
@@ -2436,21 +2478,9 @@ fn set_window_mode_internal(
         work.position.x + work_width - margin,
         work.position.y + work_height - margin,
     );
-    let desired = match mode {
-        WindowMode::Quick => choose_quick_panel_size_dip(anchor, work_area, scale),
-        WindowMode::Library => window_size_dip(mode),
-    };
-    let size = fit_window_size_to_work_area(desired, work_area, scale);
-    let minimum_size = window_min_size_native(mode, work_area, scale);
+    let (size, minimum_size, position) = resolve_window_layout(mode, anchor, work_area, scale);
     let width = size.width;
     let height = size.height;
-    let position = match mode {
-        WindowMode::Quick => place_quick_panel_window(anchor, size, work_area, scale),
-        WindowMode::Library => ScreenPoint::new(
-            work_area.left + ((work_area.right - work_area.left - width).max(0) / 2),
-            work_area.top + ((work_area.bottom - work_area.top - height).max(0) / 2),
-        ),
-    };
 
     window_operation_result("退出最大化状态", window.unmaximize())?;
     let current_monitor = window.current_monitor().ok().flatten().map(|current| {
@@ -2898,8 +2928,28 @@ fn clipboard_owner_source_app() -> Option<SourceAppIdentity> {
         .and_then(source_app_identity_for_window)
 }
 
+#[cfg(target_os = "windows")]
+fn clipboard_owner_process_name() -> Option<String> {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetClipboardOwner() -> *mut core::ffi::c_void;
+    }
+
+    let window = unsafe { GetClipboardOwner() };
+    let pid = (!window.is_null())
+        .then_some(window as isize)
+        .and_then(window_process_id)?;
+    let path = process_image_path(pid)?;
+    Some(friendly_app_name(path.to_string_lossy().as_ref()))
+}
+
 #[cfg(not(target_os = "windows"))]
 fn clipboard_owner_source_app() -> Option<SourceAppIdentity> {
+    None
+}
+
+#[cfg(not(target_os = "windows"))]
+fn clipboard_owner_process_name() -> Option<String> {
     None
 }
 
@@ -4334,6 +4384,8 @@ fn write_internal_clipboard(
 #[cfg(target_os = "windows")]
 static CLIPBOARD_MONITOR_HWND: AtomicIsize = AtomicIsize::new(0);
 #[cfg(target_os = "windows")]
+static CLIPBOARD_MONITOR_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+#[cfg(target_os = "windows")]
 static CLIPBOARD_MONITOR_EXITED: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "windows")]
 const WM_QUICKPASTE_CLIPBOARD_RECHECK: u32 = 0x8000 + 1;
@@ -4349,6 +4401,32 @@ fn power_broadcast_triggers_clipboard_recheck(wparam: usize) -> bool {
         wparam,
         PBT_APMRESUMESUSPEND_EVENT | PBT_APMRESUMEAUTOMATIC_EVENT
     )
+}
+
+fn end_session_should_prepare_shutdown(wparam: usize) -> bool {
+    wparam != 0
+}
+
+fn format_clipboard_exhaustion_warning(
+    reason: &str,
+    outcome: ClipboardExhaustionOutcome,
+    failed_format: Option<&str>,
+    owner_process: Option<&str>,
+) -> String {
+    let mut message = format!(
+        "剪贴板读取重试耗尽: reason={reason}; outcome={}",
+        outcome.as_str()
+    );
+    if let Some(format) = failed_format.filter(|value| !value.is_empty()) {
+        message.push_str(&format!("; format={format}"));
+    }
+    if let Some(owner) = owner_process
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        message.push_str(&format!("; owner={owner}"));
+    }
+    message
 }
 
 fn clipboard_monitor_next_timer_ms(delay: Option<Duration>) -> Option<u32> {
@@ -4382,21 +4460,33 @@ fn nudge_clipboard_monitor() {}
 fn stop_clipboard_monitor() {
     use windows::Win32::{
         Foundation::{HWND, LPARAM, WPARAM},
-        UI::WindowsAndMessaging::PostMessageW,
+        System::{DataExchange::RemoveClipboardFormatListener, Threading::GetCurrentThreadId},
+        UI::WindowsAndMessaging::{KillTimer, PostMessageW},
     };
 
     let raw = CLIPBOARD_MONITOR_HWND.load(Ordering::Acquire);
     if raw == 0 {
         return;
     }
+    let hwnd = HWND(raw as *mut core::ffi::c_void);
+    let on_monitor_thread =
+        CLIPBOARD_MONITOR_THREAD_ID.load(Ordering::Acquire) == unsafe { GetCurrentThreadId() };
+    if on_monitor_thread {
+        let _ = unsafe { KillTimer(Some(hwnd), CLIPBOARD_RETRY_TIMER_ID) };
+        let _ = unsafe { RemoveClipboardFormatListener(hwnd) };
+    }
     let _ = unsafe {
         PostMessageW(
-            Some(HWND(raw as *mut core::ffi::c_void)),
+            Some(hwnd),
             WM_QUICKPASTE_MONITOR_SHUTDOWN,
             WPARAM(0),
             LPARAM(0),
         )
     };
+    if on_monitor_thread {
+        // 在 WM_ENDSESSION 等回调内由监听线程自身调用时不可阻塞等待自身消息循环。
+        return;
+    }
     let deadline = Instant::now() + Duration::from_millis(200);
     while !CLIPBOARD_MONITOR_EXITED.load(Ordering::Acquire) && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(5));
@@ -4602,9 +4692,16 @@ impl ClipboardMonitorProcessor {
                     .outcome
                     .should_log(&mut self.warning_throttle, now)
                 {
+                    let failed_format = diagnostics::last_clipboard_failure_format();
+                    let owner_process = clipboard_owner_process_name();
                     log::warn!(
-                        "剪贴板读取重试耗尽: reason={reason}; outcome={}",
-                        resolution.outcome.as_str()
+                        "{}",
+                        format_clipboard_exhaustion_warning(
+                            reason,
+                            resolution.outcome,
+                            failed_format,
+                            owner_process.as_deref(),
+                        )
                     );
                 }
             }
@@ -4670,6 +4767,12 @@ fn drive_monitor_reentrant_trigger<T>(
 }
 
 #[cfg(target_os = "windows")]
+struct ClipboardMonitorWindowContext {
+    monitor: MonitorWindowState<ClipboardMonitorProcessor>,
+    app: AppHandle,
+}
+
+#[cfg(target_os = "windows")]
 fn run_windows_event_driven_clipboard_monitor(
     processor: Box<ClipboardMonitorProcessor>,
 ) -> Result<(), Box<ClipboardMonitorProcessor>> {
@@ -4680,13 +4783,14 @@ fn run_windows_event_driven_clipboard_monitor(
             System::{
                 DataExchange::{AddClipboardFormatListener, RemoveClipboardFormatListener},
                 LibraryLoader::GetModuleHandleW,
+                Threading::GetCurrentThreadId,
             },
             UI::WindowsAndMessaging::{
                 CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
                 GetWindowLongPtrW, IsWindow, KillTimer, PostQuitMessage, RegisterClassExW,
                 SetTimer, SetWindowLongPtrW, TranslateMessage, GWLP_USERDATA, MSG, WINDOW_STYLE,
-                WM_CLIPBOARDUPDATE, WM_DESTROY, WM_POWERBROADCAST, WM_TIMER, WNDCLASSEXW,
-                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+                WM_CLIPBOARDUPDATE, WM_DESTROY, WM_ENDSESSION, WM_POWERBROADCAST, WM_TIMER,
+                WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
             },
         },
     };
@@ -4714,24 +4818,31 @@ fn run_windows_event_driven_clipboard_monitor(
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        let user_data = GetWindowLongPtrW(hwnd, GWLP_USERDATA)
-            as *const MonitorWindowState<ClipboardMonitorProcessor>;
+        let user_data =
+            GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const ClipboardMonitorWindowContext;
         match msg {
             WM_CLIPBOARDUPDATE | WM_QUICKPASTE_CLIPBOARD_RECHECK => {
-                if let Some(state) = user_data.as_ref() {
-                    trigger_monitor(hwnd, state);
+                if let Some(context) = user_data.as_ref() {
+                    trigger_monitor(hwnd, &context.monitor);
                 }
                 LRESULT(0)
             }
             WM_TIMER if wparam.0 == CLIPBOARD_RETRY_TIMER_ID => {
-                if let Some(state) = user_data.as_ref() {
-                    trigger_monitor(hwnd, state);
+                if let Some(context) = user_data.as_ref() {
+                    trigger_monitor(hwnd, &context.monitor);
                 }
                 LRESULT(0)
             }
             WM_POWERBROADCAST if power_broadcast_triggers_clipboard_recheck(wparam.0) => {
-                if let Some(state) = user_data.as_ref() {
-                    trigger_monitor(hwnd, state);
+                if let Some(context) = user_data.as_ref() {
+                    trigger_monitor(hwnd, &context.monitor);
+                }
+                LRESULT(0)
+            }
+            WM_ENDSESSION if end_session_should_prepare_shutdown(wparam.0) => {
+                if let Some(context) = user_data.as_ref() {
+                    log::info!("QuickPaste exit: reason=windows-endsession; code=0");
+                    prepare_app_shutdown(&context.app);
                 }
                 LRESULT(0)
             }
@@ -4763,7 +4874,7 @@ fn run_windows_event_driven_clipboard_monitor(
         ..Default::default()
     };
     let _ = unsafe { RegisterClassExW(&window_class) };
-    // 使用隐藏顶层工具窗口而非 HWND_MESSAGE，以同时接收 WM_CLIPBOARDUPDATE 与系统广播 WM_POWERBROADCAST。
+    // 使用隐藏顶层工具窗口而非 HWND_MESSAGE，以同时接收 WM_CLIPBOARDUPDATE、WM_POWERBROADCAST 与 WM_ENDSESSION。
     let Ok(hwnd) = (unsafe {
         CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -4787,19 +4898,22 @@ fn run_windows_event_driven_clipboard_monitor(
         return Err(processor);
     }
 
-    let boxed_ptr = Box::into_raw(Box::new(MonitorWindowState::new(*processor)));
+    let app_handle = processor.app.clone();
+    let boxed_ptr = Box::into_raw(Box::new(ClipboardMonitorWindowContext {
+        monitor: MonitorWindowState::new(*processor),
+        app: app_handle,
+    }));
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, boxed_ptr as isize);
     }
+    CLIPBOARD_MONITOR_THREAD_ID.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
     CLIPBOARD_MONITOR_EXITED.store(false, Ordering::Release);
     CLIPBOARD_MONITOR_HWND.store(hwnd.0 as isize, Ordering::Release);
 
     // 启动即做一次基线扫描，后续完全由 WM_CLIPBOARDUPDATE / 休眠唤醒 / 退避单次定时器驱动。
     unsafe {
-        if let Some(state) =
-            (boxed_ptr as *const MonitorWindowState<ClipboardMonitorProcessor>).as_ref()
-        {
-            trigger_monitor(hwnd, state);
+        if let Some(context) = (boxed_ptr as *const ClipboardMonitorWindowContext).as_ref() {
+            trigger_monitor(hwnd, &context.monitor);
         }
     }
 
@@ -4812,6 +4926,7 @@ fn run_windows_event_driven_clipboard_monitor(
     }
 
     CLIPBOARD_MONITOR_HWND.store(0, Ordering::Release);
+    CLIPBOARD_MONITOR_THREAD_ID.store(0, Ordering::Release);
     unsafe {
         // 即使 GetMessageW 异常退出或收到外部 WM_QUIT，也必须先注销并销毁窗口、清空 GWLP_USERDATA，再释放堆状态。
         if IsWindow(Some(hwnd)).as_bool() {
@@ -5273,6 +5388,39 @@ fn prepare_app_shutdown(app: &AppHandle) {
     }
 }
 
+pub(crate) fn launch_update_installer_with_clean_shutdown<F>(
+    app: &AppHandle,
+    launch: F,
+) -> Result<(), String>
+where
+    F: FnOnce() -> Result<(), String>,
+{
+    let launch_result = if let Some(history_state) = app.try_state::<HistoryRuntimeState>() {
+        if let Ok(mut runtime) = history_state.runtime.lock() {
+            // 持有历史运行时锁期间先落盘 clean_shutdown 并截断 WAL，避免静默安装器提前强杀导致快启失效。
+            if let Err(error) = runtime.flush_clean_shutdown_marker() {
+                log::warn!("更新安装前无法写入历史干净关闭标记: {error}");
+            }
+            let result = launch();
+            if result.is_ok() {
+                runtime.close_after_clean_shutdown();
+            } else if let Err(error) = runtime.clear_clean_shutdown_marker() {
+                log::warn!("更新安装启动失败后无法恢复干净关闭标记: {error}");
+            }
+            result
+        } else {
+            launch()
+        }
+    } else {
+        launch()
+    };
+    if launch_result.is_ok() {
+        log::info!("QuickPaste exit: reason=update-install; code=0");
+        prepare_app_shutdown(app);
+    }
+    launch_result
+}
+
 fn flush_acceptance_metrics(app: &AppHandle) {
     if app
         .try_state::<AcceptanceMetricsState>()
@@ -5629,15 +5777,13 @@ fn initialize_history_runtime(data_directory: PathBuf) -> Result<HistoryRuntimeS
     history::HistoryRuntime::open(data_directory).map(HistoryRuntimeState::new)
 }
 
-fn initialize_history_runtime_off_ui_thread(
+fn spawn_history_runtime_initialization(
     data_directory: PathBuf,
-) -> Result<HistoryRuntimeState, String> {
+) -> Result<thread::JoinHandle<Result<HistoryRuntimeState, String>>, String> {
     thread::Builder::new()
         .name("quickpaste-history-init".to_owned())
         .spawn(move || initialize_history_runtime(data_directory))
-        .map_err(|_| "无法启动历史初始化线程".to_owned())?
-        .join()
-        .map_err(|_| "历史初始化线程异常结束".to_owned())?
+        .map_err(|_| "无法启动历史初始化线程".to_owned())
 }
 
 fn execute_history_operation<T, F>(state: HistoryRuntimeState, operation: F) -> Result<T, String>
@@ -5728,6 +5874,9 @@ fn history_maintenance_loop(runtime: Weak<Mutex<history::HistoryRuntime>>) {
         }
         if let Err(error) = runtime.maybe_merge_fts_index() {
             log::warn!("后台 FTS5 增量合并失败，将在后续周期重试: {error}");
+        }
+        if let Err(error) = runtime.maybe_checkpoint_wal_passive() {
+            log::warn!("后台 WAL 被动检查点失败，将在后续周期重试: {error}");
         }
     }
 }
@@ -6026,8 +6175,7 @@ async fn apply_history_batch(
     history_state: State<'_, HistoryRuntimeState>,
 ) -> Result<history::BatchResult, String> {
     run_history_operation(history_state.inner().clone(), move |runtime| {
-        runtime
-            .with_connection(|connection| history::apply_history_batch(connection, target, action))
+        runtime.apply_batch(target, action)
     })
     .await
 }
@@ -6882,17 +7030,14 @@ pub fn run() {
                 return Err(std::io::Error::other("验收指标运行时被重复注册").into());
             }
             metrics_state.schedule_flush();
-            let history_state = initialize_history_runtime_off_ui_thread(history_data_directory)
+            // 先在后台线程并行打开/校验历史库，与 OCR、快捷键和托盘初始化重叠以缩短冷启动阻塞。
+            let history_init_handle = spawn_history_runtime_initialization(history_data_directory)
                 .map_err(std::io::Error::other)?;
-            if !app.manage(history_state.clone()) {
-                return Err(std::io::Error::other("历史运行时被重复注册").into());
-            }
             let ocr_runtime = ocr::OcrRuntime::new()
                 .map_err(|_| std::io::Error::other("无法启动本地 OCR 运行时"))?;
             if !app.manage(ocr_runtime) {
                 return Err(std::io::Error::other("OCR 运行时被重复注册").into());
             }
-            start_history_maintenance(&history_state).map_err(std::io::Error::other)?;
             tauri::async_runtime::spawn_blocking(updater::cleanup_stale_update_directories);
             if let Err(error) = app.global_shortcut().register(open_shortcut) {
                 log::warn!("全局快捷键 Ctrl+Shift+V 注册失败: {error}");
@@ -6971,6 +7116,20 @@ pub fn run() {
 
             #[cfg(target_os = "windows")]
             start_foreground_tracking(app.handle());
+            if let Err(error) = set_screen_capture_protection(
+                initial_screen_capture_protection(),
+                app.handle().clone(),
+            ) {
+                log::warn!("首次显示前无法应用窗口捕获策略: {error}");
+            }
+            let history_state = history_init_handle
+                .join()
+                .map_err(|_| std::io::Error::other("历史初始化线程异常结束"))?
+                .map_err(std::io::Error::other)?;
+            if !app.manage(history_state.clone()) {
+                return Err(std::io::Error::other("历史运行时被重复注册").into());
+            }
+            start_history_maintenance(&history_state).map_err(std::io::Error::other)?;
             start_clipboard_monitor(
                 app.handle().clone(),
                 capture_control.clone(),
@@ -6979,12 +7138,6 @@ pub fn run() {
                 internal_clipboard_writes.clone(),
                 metrics_state.clone(),
             );
-            if let Err(error) = set_screen_capture_protection(
-                initial_screen_capture_protection(),
-                app.handle().clone(),
-            ) {
-                log::warn!("首次显示前无法应用窗口捕获策略: {error}");
-            }
             if !start_hidden {
                 let _ = show_quick_panel(app.handle(), None, None, false, None);
             }
@@ -7786,7 +7939,7 @@ mod tests {
 
     #[test]
     fn app_icon_cache_keeps_hits_and_misses_with_a_bounded_capacity() {
-        assert_eq!(APP_ICON_CACHE_CAPACITY, 96);
+        assert_eq!(APP_ICON_CACHE_CAPACITY, 256);
         let mut cache = AppIconCache::new(2);
         cache.insert("c:\\apps\\one.exe".into(), Some("one-icon".into()));
         cache.insert("c:\\apps\\missing.exe".into(), None);
@@ -10208,5 +10361,84 @@ mod tests {
                 "{paste_cmd} must acquire PASTE_OPERATION before CLIPBOARD_ACCESS"
             );
         }
+    }
+
+    #[test]
+    fn window_positioning_falls_back_to_primary_work_area_center_when_anchor_and_cursor_missing() {
+        let work_area = ScreenRect::new(16, 16, 1904, 1024);
+
+        // Quick 模式下 preferred_anchor 与 cursor_position 均不可用：不报错，回退到主屏工作区中心。
+        let (quick_anchor, quick_monitor_point) =
+            resolve_window_anchor_and_monitor_point(WindowMode::Quick, None, None, None);
+        assert_eq!(quick_anchor, None);
+        assert_eq!(quick_monitor_point, None);
+        let (quick_size, _, quick_pos) =
+            resolve_window_layout(WindowMode::Quick, quick_anchor, work_area, 1.0);
+        assert_eq!(quick_pos, center_window_in_work_area(quick_size, work_area));
+        assert!(quick_pos.x >= work_area.left);
+        assert!(quick_pos.y >= work_area.top);
+        assert!(quick_pos.x + quick_size.width <= work_area.right);
+        assert!(quick_pos.y + quick_size.height <= work_area.bottom);
+
+        // Library 模式下 cursor_position 不可用：同样回退到主屏工作区中心。
+        let (lib_anchor, lib_monitor_point) =
+            resolve_window_anchor_and_monitor_point(WindowMode::Library, None, None, None);
+        assert_eq!(lib_anchor, None);
+        assert_eq!(lib_monitor_point, None);
+        let (lib_size, _, lib_pos) =
+            resolve_window_layout(WindowMode::Library, lib_anchor, work_area, 1.5);
+        assert_eq!(lib_pos, center_window_in_work_area(lib_size, work_area));
+
+        // 存在有效 cursor 时仍按原逻辑定位到光标附近而非居中。
+        let pointer = ScreenPoint::new(100, 120);
+        let (ptr_anchor, ptr_monitor_point) =
+            resolve_window_anchor_and_monitor_point(WindowMode::Quick, None, Some(pointer), None);
+        assert_eq!(ptr_anchor, Some(ScreenRect::from_point(pointer)));
+        assert_eq!(ptr_monitor_point, Some(pointer));
+        let (ptr_size, _, ptr_pos) =
+            resolve_window_layout(WindowMode::Quick, ptr_anchor, work_area, 1.0);
+        assert_ne!(ptr_pos, center_window_in_work_area(ptr_size, work_area));
+    }
+
+    #[test]
+    fn end_session_wparam_gates_clean_shutdown_preparation() {
+        assert!(!end_session_should_prepare_shutdown(0));
+        assert!(end_session_should_prepare_shutdown(1));
+    }
+
+    #[test]
+    fn clipboard_exhaustion_warning_includes_format_and_owner_without_content() {
+        let with_both = format_clipboard_exhaustion_warning(
+            "required-format-read",
+            ClipboardExhaustionOutcome::Dropped,
+            Some("text"),
+            Some("WeChat"),
+        );
+        assert_eq!(
+            with_both,
+            "剪贴板读取重试耗尽: reason=required-format-read; outcome=dropped; format=text; owner=WeChat"
+        );
+
+        let without_format = format_clipboard_exhaustion_warning(
+            "clipboard-open",
+            ClipboardExhaustionOutcome::RetryScheduled,
+            None,
+            Some("Excel"),
+        );
+        assert_eq!(
+            without_format,
+            "剪贴板读取重试耗尽: reason=clipboard-open; outcome=retry_scheduled; owner=Excel"
+        );
+
+        let minimal = format_clipboard_exhaustion_warning(
+            "sequence-changed",
+            ClipboardExhaustionOutcome::Superseded,
+            None,
+            Some("   "),
+        );
+        assert_eq!(
+            minimal,
+            "剪贴板读取重试耗尽: reason=sequence-changed; outcome=superseded"
+        );
     }
 }

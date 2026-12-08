@@ -1,4 +1,5 @@
 import {
+  encodeHistoryCursor,
   historyQueryKey,
   historyMatchBadge,
   isValidHistoryCursor,
@@ -90,6 +91,20 @@ describe('history query contract', () => {
     expect(isValidHistoryCursor(encodeNativeCursor('-62167219200000\nmin'))).toBe(true)
     expect(isValidHistoryCursor(encodeNativeCursor('253402300799999\nmax'))).toBe(true)
     expect(normalizeHistoryQuery({ ...query, cursor }).cursor).toBe(cursor)
+  })
+
+  it('encodes canonical native cursors and rejects invalid coordinates', () => {
+    const encoded = encodeHistoryCursor('2026-07-20T00:00:00.000Z', 'clip-100')
+    expect(encoded).toBe(encodeNativeCursor(`${Date.parse('2026-07-20T00:00:00.000Z')}\nclip-100`))
+    expect(isValidHistoryCursor(encoded)).toBe(true)
+
+    const unicodeEncoded = encodeHistoryCursor('2026-07-20T00:00:00.000Z', '中文-id')
+    expect(isValidHistoryCursor(unicodeEncoded)).toBe(true)
+
+    expect(encodeHistoryCursor('not-a-date', 'clip-100')).toBeUndefined()
+    expect(encodeHistoryCursor('2026-07-20T00:00:00.000Z', ' padded')).toBeUndefined()
+    expect(encodeHistoryCursor('2026-07-20T00:00:00.000Z', 'bad\nid')).toBeUndefined()
+    expect(encodeHistoryCursor('2026-07-20T00:00:00.000Z', 'x'.repeat(400))).toBeUndefined()
   })
 
   it('mirrors Unicode final-sigma folding and UTF-16 source ordering', () => {

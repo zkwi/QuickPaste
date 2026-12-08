@@ -1,5 +1,6 @@
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import App from './App.vue'
+import { encodeHistoryCursor } from './domain/historyQuery'
 import { normalizeStoredSettings } from './domain/settings'
 import { clearClipThumbnailCache, getCachedClipThumbnail } from './platform/thumbnailCache'
 
@@ -4449,5 +4450,573 @@ describe('native setting reliability', () => {
     await vi.advanceTimersByTimeAsync(5_000)
     await flushPromises()
     expect(historyMocks.queryNativeHistory).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps quick pinned badge and library global counts accurate across filters, pagination, search, pin/unpin, delete/undo, and non-all captures', async () => {
+    vi.useFakeTimers()
+    let captureHandler: ((payload: Record<string, unknown>) => void) | undefined
+    desktopMocks.connectNativeClipboard.mockImplementationOnce(async (handler) => {
+      captureHandler = handler
+      return () => undefined
+    })
+
+    // 65 records: page 1 (items 1..50) has only 1 pinned text & 2 images;
+    // page 2 (items 51..65) has 3 more pinned items (code, link, image) & 3 images -> global all=65, pinned=4, image=5.
+    const kinds = ['text', 'code', 'link', 'file'] as const
+    const baseTime = Date.parse('2026-07-24T04:00:00.000Z')
+    const db: Array<Record<string, unknown>> = Array.from({ length: 65 }, (_, index) => {
+      const id = `clip-${String(index + 1).padStart(3, '0')}`
+      const isImage = index === 10 || index === 20 || index === 52 || index === 55 || index === 60
+      const kind = isImage
+        ? 'image'
+        : index === 0
+          ? 'text'
+          : index === 50
+            ? 'code'
+            : index === 51
+              ? 'link'
+              : kinds[index % kinds.length]
+      const pinned = index === 0 || index === 50 || index === 51 || index === 52
+      return {
+        id,
+        kind,
+        title: `记录 ${index + 1}`,
+        content: isImage ? '' : `content ${index + 1} ${kind}`,
+        ...(isImage ? { imageUrl: 'data:image/png;base64,AAAA', imageHash: String(index + 1).padStart(64, '0') } : {}),
+        sourceApp: index % 2 === 0 ? 'VSCode' : 'Chrome',
+        copiedAt: new Date(baseTime - index * 60_000).toISOString(),
+        pinned,
+        permanent: index === 5,
+        formats: [isImage ? 'image' : 'text'],
+        searchTerms: [],
+      }
+    })
+
+    historyMocks.queryNativeHistory.mockReset().mockImplementation(async (query) => {
+      const normalizedText = String(query.text ?? '').normalize('NFKC').toLocaleLowerCase().trim()
+      const requestedKinds = Array.isArray(query.kinds) ? query.kinds : []
+      const requestedSources = Array.isArray(query.sourceApps) ? query.sourceApps : []
+      const matched = db.filter((item) => {
+        const visibleText = `${item.title ?? ''}\n${item.content ?? ''}\n${item.sourceApp ?? ''}`.normalize('NFKC').toLocaleLowerCase()
+        return (!normalizedText || visibleText.includes(normalizedText))
+          && (requestedKinds.length === 0 || requestedKinds.includes(item.kind))
+          && (requestedSources.length === 0 || requestedSources.includes(item.sourceApp))
+          && (query.pinned === undefined || item.pinned === query.pinned)
+          && (query.permanent === undefined || item.permanent === query.permanent)
+      })
+
+      let startIndex = 0
+      if (query.cursor) {
+        const boundaryIndex = matched.findIndex((item) => (
+          encodeHistoryCursor(String(item.copiedAt), String(item.id)) === query.cursor
+        ))
+        startIndex = boundaryIndex >= 0 ? boundaryIndex + 1 : matched.length
+      }
+      const limit = Number(query.limit ?? 50)
+      const slice = matched.slice(startIndex, startIndex + limit)
+      const hasMore = startIndex + limit < matched.length
+      const last = slice.at(-1)
+      const nextCursor = hasMore && last
+        ? encodeHistoryCursor(String(last.copiedAt), String(last.id))
+        : undefined
+      const summaries = slice.map((item) => {
+        const { imageUrl: _imageUrl, ...summary } = item
+        return { ...summary, searchTerms: [], payloadLoaded: false }
+      })
+      const globalCounts = {
+        all: db.length,
+        pinned: db.filter((item) => item.pinned === true).length,
+        image: db.filter((item) => item.kind === 'image').length,
+      }
+      return {
+        items: summaries,
+        ...(nextCursor ? { nextCursor } : {}),
+        totalCount: matched.length,
+        ...(query.cursor ? {} : { globalCounts }),
+      }
+    })
+    historyMocks.applyNativeHistoryMutation.mockReset().mockImplementation(async (mutation: {
+      deleteIds: string[]
+      upserts: Array<Record<string, unknown> & { id: string }>
+    }) => {
+      const deleted = new Set(mutation.deleteIds)
+      const upsertById = new Map(mutation.upserts.map((item) => [item.id, item]))
+      const remaining = db.filter((item) => !deleted.has(String(item.id)) && !upsertById.has(String(item.id)))
+      db.splice(0, db.length, ...mutation.upserts.map((item) => ({ ...item })), ...remaining)
+      return { prunedIds: [] }
+    })
+
+    const wrapper = mount(App, { attachTo: document.body })
+    await flushPromises()
+
+    // Page 1 only loaded 1 pinned item, yet global pinned badge must show 4.
+    expect(wrapper.findAll('.clip-row')).toHaveLength(50)
+    expect(wrapper.get('[data-testid="filter-pinned"] .chip-count').text()).toBe('4')
+
+    // Switching across every category tab keeps pinned badge fixed at 4.
+    for (const filterId of ['text', 'code', 'link', 'image', 'file', 'pinned', 'all'] as const) {
+      await wrapper.get(`[data-testid="filter-${filterId}"]`).trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[data-testid="filter-pinned"] .chip-count').text()).toBe('4')
+    }
+
+    // Loading page 2 (cursor != null, backend omits globalCounts) preserves globalCounts=4.
+    await wrapper.get('[data-testid="history-load-more"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('.clip-row')).toHaveLength(65)
+    expect(wrapper.get('[data-testid="filter-pinned"] .chip-count').text()).toBe('4')
+
+    // Search, @source, impossible @source, and ; snippet filters do not corrupt pinned badge.
+    const search = wrapper.get('[data-testid="search-input"]')
+    await search.setValue('nonexistent-query')
+    await vi.advanceTimersByTimeAsync(150)
+    await flushPromises()
+    expect(wrapper.get('[data-testid="filter-pinned"] .chip-count').text()).toBe('4')
+
+    await search.setValue('@VSCode')
+    await vi.advanceTimersByTimeAsync(150)
+    await flushPromises()
+    expect(wrapper.get('[data-testid="filter-pinned"] .chip-count').text()).toBe('4')
+
+    await search.setValue('; ')
+    await vi.advanceTimersByTimeAsync(150)
+    await flushPromises()
+    expect(wrapper.get('[data-testid="filter-pinned"] .chip-count').text()).toBe('4')
+
+    await search.setValue('')
+    await flushPromises()
+
+    // Switch to text tab: unpin/pin clip-001 updates badge optimistically and stays consistent.
+    await wrapper.get('[data-testid="filter-text"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="pin-clip-clip-001"]').trigger('click')
+    expect(wrapper.get('[data-testid="filter-pinned"] .chip-count').text()).toBe('3')
+    await wrapper.get('[data-testid="pin-clip-clip-001"]').trigger('click')
+    expect(wrapper.get('[data-testid="filter-pinned"] .chip-count').text()).toBe('4')
+
+    // Deleting a pinned item and undoing keeps pinned count exact.
+    const row = wrapper.get('[data-clip-id="clip-001"] .clip-primary')
+    ;(row.element as HTMLElement).focus()
+    row.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true, cancelable: true }))
+    await wrapper.vm.$nextTick()
+    expect(wrapper.get('[data-testid="filter-pinned"] .chip-count').text()).toBe('3')
+    await wrapper.get('.undo-toast button').trigger('click')
+    await wrapper.vm.$nextTick()
+    expect(wrapper.get('[data-testid="filter-pinned"] .chip-count').text()).toBe('4')
+
+    // New image capture arriving while on "text" filter (not "all") still refreshes globalCounts accurately.
+    captureHandler?.({
+      kind: 'image',
+      content: 'data:image/png;base64,iVBORw0KGgo=',
+      capturedAt: '2026-07-24T04:01:00.000Z',
+      sourceApp: 'SnippingTool',
+      width: 16,
+      height: 16,
+      formats: ['image'],
+      imageHash: 'f'.repeat(64),
+    })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="filter-pinned"] .chip-count').text()).toBe('4')
+
+    // LibraryManager shows authoritative all/pinned/image counts in native mode and keeps them stable across sections.
+    await wrapper.get('[data-testid="open-library"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="library-section-all"] span').text()).toBe('66')
+    expect(wrapper.get('[data-testid="library-section-pinned"] span').text()).toBe('4')
+    expect(wrapper.get('[data-testid="library-section-images"] span').text()).toBe('6')
+
+    await wrapper.get('[data-testid="library-section-images"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="library-section-all"] span').text()).toBe('66')
+    expect(wrapper.get('[data-testid="library-section-pinned"] span').text()).toBe('4')
+    expect(wrapper.get('[data-testid="library-section-images"] span').text()).toBe('6')
+
+    await wrapper.get('[data-testid="library-section-pinned"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="library-section-all"] span').text()).toBe('66')
+    expect(wrapper.get('[data-testid="library-section-pinned"] span').text()).toBe('4')
+    expect(wrapper.get('[data-testid="library-section-images"] span').text()).toBe('6')
+    wrapper.unmount()
+  })
+
+  it('refreshes native search when IME composition commits text via blur in both quick and manager views', async () => {
+    vi.useFakeTimers()
+    historyMocks.queryNativeHistory.mockReset().mockResolvedValue({ items: [], totalCount: 0 })
+
+    const wrapper = mount(App, { attachTo: document.body })
+    await flushPromises()
+    historyMocks.queryNativeHistory.mockClear()
+
+    // Quick search: compositionstart -> input -> blur (no compositionend) must trigger native refresh.
+    const quickSearch = wrapper.get('[data-testid="search-input"]')
+    await quickSearch.trigger('compositionstart')
+    await quickSearch.setValue('中文失焦')
+    await vi.advanceTimersByTimeAsync(150)
+    expect(historyMocks.queryNativeHistory).not.toHaveBeenCalled()
+
+    await quickSearch.trigger('blur')
+    await flushPromises()
+    expect(historyMocks.queryNativeHistory).toHaveBeenCalledTimes(1)
+    expect(historyMocks.queryNativeHistory).toHaveBeenLastCalledWith(expect.objectContaining({ text: '中文失焦' }))
+
+    // Library manager search: compositionstart -> input -> blur must also trigger native refresh.
+    await wrapper.get('[data-testid="open-library"]').trigger('click')
+    await flushPromises()
+    historyMocks.queryNativeHistory.mockClear()
+
+    const managerSearch = wrapper.get('[data-testid="manager-search-input"]')
+    await managerSearch.trigger('compositionstart')
+    await managerSearch.setValue('管理失焦')
+    await vi.advanceTimersByTimeAsync(150)
+    expect(historyMocks.queryNativeHistory).not.toHaveBeenCalled()
+
+    await managerSearch.trigger('blur')
+    await flushPromises()
+    expect(historyMocks.queryNativeHistory).toHaveBeenCalledTimes(1)
+    expect(historyMocks.queryNativeHistory).toHaveBeenLastCalledWith(expect.objectContaining({ text: '管理失焦' }))
+    wrapper.unmount()
+  })
+
+  it('collapses oversized unfiltered quick pages back to 50 on session reset without deleting items and preserves pagination cursor', async () => {
+    let quickSessionHandler: ((session?: { sessionId?: number; sourceApp?: string; elevated?: boolean }) => void) | undefined
+    desktopMocks.connectQuickPanelSession.mockImplementationOnce(async (handler) => {
+      quickSessionHandler = handler
+      return () => undefined
+    })
+
+    const baseTime = Date.parse('2026-07-24T04:00:00.000Z')
+    const allItems = Array.from({ length: 65 }, (_, index) => ({
+      id: `page-clip-${String(index + 1).padStart(3, '0')}`,
+      kind: 'text',
+      title: `条目 ${index + 1}`,
+      content: `item ${index + 1}`,
+      sourceApp: 'Notepad',
+      copiedAt: new Date(baseTime - index * 60_000).toISOString(),
+      pinned: false,
+      formats: ['text'],
+      searchTerms: [],
+      payloadLoaded: false,
+    }))
+
+    historyMocks.queryNativeHistory.mockReset().mockImplementation(async (query) => {
+      let startIndex = 0
+      if (query.cursor) {
+        const boundaryIndex = allItems.findIndex((item) => (
+          encodeHistoryCursor(item.copiedAt, item.id) === query.cursor
+        ))
+        startIndex = boundaryIndex >= 0 ? boundaryIndex + 1 : allItems.length
+      }
+      const slice = allItems.slice(startIndex, startIndex + 50)
+      const hasMore = startIndex + 50 < allItems.length
+      const last = slice.at(-1)
+      return {
+        items: slice,
+        ...(hasMore && last ? { nextCursor: encodeHistoryCursor(last.copiedAt, last.id) } : {}),
+        totalCount: allItems.length,
+        ...(query.cursor ? {} : { globalCounts: { all: allItems.length, pinned: 0, image: 0 } }),
+      }
+    })
+
+    const wrapper = mount(App, { attachTo: document.body })
+    await flushPromises()
+    expect(wrapper.findAll('.clip-row')).toHaveLength(50)
+
+    await wrapper.get('[data-testid="history-load-more"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('.clip-row')).toHaveLength(65)
+    historyMocks.applyNativeHistoryMutation.mockClear()
+    historyMocks.queryNativeHistory.mockClear()
+
+    // Re-opening quick session while unfiltered collapses back to 50 DOM rows without mutating SQLite.
+    quickSessionHandler?.({ sessionId: 1, sourceApp: 'Notepad', elevated: false })
+    await flushPromises()
+    expect(wrapper.findAll('.clip-row')).toHaveLength(50)
+    expect(historyMocks.applyNativeHistoryMutation).not.toHaveBeenCalled()
+
+    // Pagination still works from item #50's canonical cursor.
+    const expectedCursor = encodeHistoryCursor(allItems[49].copiedAt, allItems[49].id)
+    await wrapper.get('[data-testid="history-load-more"]').trigger('click')
+    await flushPromises()
+    expect(historyMocks.queryNativeHistory).toHaveBeenCalledWith(expect.objectContaining({ cursor: expectedCursor }))
+    expect(wrapper.findAll('.clip-row')).toHaveLength(65)
+    wrapper.unmount()
+  })
+
+  it('pauses relative time refreshes while hidden and calibrates immediately on quick session wakeup', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-07-24T04:00:00.000Z'))
+    let quickSessionHandler: ((session?: { sessionId?: number; sourceApp?: string; elevated?: boolean }) => void) | undefined
+    desktopMocks.connectQuickPanelSession.mockImplementationOnce(async (handler) => {
+      quickSessionHandler = handler
+      return () => undefined
+    })
+    legacyHistory = [{
+      id: 'time-clip',
+      kind: 'text',
+      title: '时间测试',
+      content: 'time test',
+      sourceApp: 'Notepad',
+      copiedAt: '2026-07-24T04:00:00.000Z',
+      pinned: false,
+      formats: ['text'],
+      searchTerms: [],
+    }]
+
+    const hiddenDescriptor = Object.getOwnPropertyDescriptor(document, 'hidden')
+    let hiddenState = false
+    Object.defineProperty(document, 'hidden', {
+      configurable: true,
+      get: () => hiddenState,
+    })
+    try {
+      const wrapper = mount(App, { attachTo: document.body })
+      await flushPromises()
+      expect(wrapper.get('[data-clip-id="time-clip"] .clip-time').text()).toBe('刚刚')
+
+      hiddenState = true
+      document.dispatchEvent(new Event('visibilitychange'))
+      await vi.advanceTimersByTimeAsync(5 * 60_000)
+      await wrapper.vm.$nextTick()
+      // No background tick occurred while hidden.
+      expect(wrapper.get('[data-clip-id="time-clip"] .clip-time').text()).toBe('刚刚')
+
+      // Waking via quick panel session immediately calibrates relative time.
+      hiddenState = false
+      quickSessionHandler?.({ sessionId: 2, sourceApp: 'Notepad', elevated: false })
+      await flushPromises()
+      expect(wrapper.get('[data-clip-id="time-clip"] .clip-time').text()).toBe('5 分钟前')
+      wrapper.unmount()
+    } finally {
+      if (hiddenDescriptor) Object.defineProperty(document, 'hidden', hiddenDescriptor)
+      else delete (document as unknown as { hidden?: boolean }).hidden
+    }
+  })
+
+  it('evicts only deleted image thumbnails on ID-based batch delete and renders icon buttons for collection actions', async () => {
+    const hashKeep = '1'.repeat(64)
+    const hashDrop = '2'.repeat(64)
+    legacyHistory = [
+      {
+        id: 'img-keep', kind: 'image', title: '保留图片', content: '',
+        sourceApp: 'SnippingTool', copiedAt: '2026-07-24T04:00:00.000Z', pinned: false,
+        formats: ['image'], searchTerms: [], imageHash: hashKeep,
+      },
+      {
+        id: 'img-drop', kind: 'image', title: '删除图片', content: '',
+        sourceApp: 'SnippingTool', copiedAt: '2026-07-24T03:59:00.000Z', pinned: false,
+        formats: ['image'], searchTerms: [], imageHash: hashDrop,
+      },
+    ]
+    historyMocks.listNativeHistoryCollections.mockResolvedValue([
+      { id: 'col-work', name: 'Work', sortOrder: 0, createdAt: '2026-07-20T00:00:00.000Z', updatedAt: '2026-07-20T00:00:00.000Z' },
+    ])
+    historyMocks.loadNativeClipThumbnail.mockImplementation(async (id) => `data:image/png;base64,${id === 'img-keep' ? 'QUFB' : 'QkJC'}`)
+    historyMocks.applyNativeHistoryBatch.mockImplementationOnce(async () => {
+      legacyHistory = legacyHistory?.filter((item) => item.id !== 'img-drop') ?? []
+      return { matchedCount: 1, changedCount: 0, deletedCount: 1, prunedIds: [] }
+    })
+
+    const wrapper = mount(App, { attachTo: document.body })
+    await flushPromises()
+    expect(getCachedClipThumbnail('img-keep', hashKeep)).toBe('data:image/png;base64,QUFB')
+    expect(getCachedClipThumbnail('img-drop', hashDrop)).toBe('data:image/png;base64,QkJC')
+
+    await wrapper.get('[data-testid="open-library"]').trigger('click')
+    await flushPromises()
+
+    // Collection rename/delete actions use SVG icons with full accessible labels and tooltips (no text overflow).
+    const renameButton = wrapper.get('[data-testid="manager-rename-collection-col-work"]')
+    const deleteButton = wrapper.get('[data-testid="manager-delete-collection-col-work"]')
+    expect(renameButton.text()).toBe('')
+    expect(deleteButton.text()).toBe('')
+    expect(renameButton.find('svg').exists()).toBe(true)
+    expect(deleteButton.find('svg').exists()).toBe(true)
+    expect(renameButton.attributes('aria-label')).toContain('Work')
+    expect(renameButton.attributes('title')).toContain('Work')
+    expect(deleteButton.attributes('aria-label')).toContain('Work')
+    expect(deleteButton.attributes('title')).toContain('Work')
+
+    // Batch-deleting only img-drop evicts img-drop while preserving img-keep in thumbnail cache.
+    await wrapper.get('[data-testid="manager-select-img-drop"]').trigger('click')
+    await wrapper.get('[data-testid="manager-delete"]').trigger('click')
+    await wrapper.get('[data-testid="manager-confirm-delete"]').trigger('click')
+    await flushPromises()
+
+    expect(getCachedClipThumbnail('img-drop', hashDrop)).toBeUndefined()
+    expect(getCachedClipThumbnail('img-keep', hashKeep)).toBe('data:image/png;base64,QUFB')
+    wrapper.unmount()
+  })
+
+  it('suppresses stale empty states and stale filter counts while native quick category switches or searches are pending', async () => {
+    vi.useFakeTimers()
+    const textClip = {
+      id: 'pending-text', kind: 'text', title: '文本条目', content: 'hello', sourceApp: 'Notepad',
+      copiedAt: '2026-07-24T04:00:00.000Z', pinned: false, formats: ['text'], searchTerms: [], payloadLoaded: false,
+    }
+    const imageClip = {
+      id: 'pending-image', kind: 'image', title: '图片条目', content: '', sourceApp: 'SnippingTool',
+      copiedAt: '2026-07-24T03:59:00.000Z', pinned: false, formats: ['image'], searchTerms: [], payloadLoaded: false,
+      imageHash: 'a'.repeat(64),
+    }
+
+    let resolveDeferred: ((page: {
+      items: unknown[]
+      totalCount: number
+      globalCounts: { all: number; pinned: number; image: number }
+    }) => void) | undefined
+
+    historyMocks.queryNativeHistory.mockReset()
+      // Initial unfiltered load: 2 clips
+      .mockResolvedValueOnce({
+        items: [textClip, imageClip],
+        totalCount: 2,
+        globalCounts: { all: 2, pinned: 0, image: 1 },
+      })
+      // Switch to empty "file" category (deferred)
+      .mockImplementationOnce(() => new Promise((resolve) => {
+        resolveDeferred = resolve
+      }))
+      // Switch from empty "file" to non-empty "image" category (deferred)
+      .mockImplementationOnce(() => new Promise((resolve) => {
+        resolveDeferred = resolve
+      }))
+      // Search query (deferred)
+      .mockImplementationOnce(() => new Promise((resolve) => {
+        resolveDeferred = resolve
+      }))
+
+    const wrapper = mount(App, { attachTo: document.body })
+    await flushPromises()
+    expect(wrapper.findAll('.clip-row')).toHaveLength(2)
+
+    // 1) Switching from "all" (2 items) to "file" (pending): must NOT flash stale "2 条".
+    await wrapper.get('[data-testid="filter-file"]').trigger('click')
+    await wrapper.vm.$nextTick()
+    expect(wrapper.find('[data-testid="quick-filter-count"]').exists()).toBe(false)
+
+    resolveDeferred?.({
+      items: [],
+      totalCount: 0,
+      globalCounts: { all: 2, pinned: 0, image: 1 },
+    })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="quick-filter-count"]').text()).toBe('0 条')
+    expect(wrapper.find('[data-testid="empty-category"]').exists()).toBe(true)
+
+    // 2) Switching from empty "file" to non-empty "image" (pending): must NOT flash "还没有图片记录" or "0 条".
+    await wrapper.get('[data-testid="filter-image"]').trigger('click')
+    await wrapper.vm.$nextTick()
+    expect(wrapper.find('[data-testid="empty-category"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="empty-history"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="no-results"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="quick-filter-count"]').exists()).toBe(false)
+
+    resolveDeferred?.({
+      items: [imageClip],
+      totalCount: 1,
+      globalCounts: { all: 2, pinned: 0, image: 1 },
+    })
+    await flushPromises()
+    expect(wrapper.findAll('.clip-row')).toHaveLength(1)
+    expect(wrapper.get('[data-testid="quick-filter-count"]').text()).toBe('1 条')
+
+    // 3) Typing a search query while debouncing / in-flight suppresses stale "1 条" until resolved.
+    await wrapper.get('[data-testid="search-input"]').setValue('missing')
+    await wrapper.vm.$nextTick()
+    expect(wrapper.find('[data-testid="quick-filter-count"]').exists()).toBe(false)
+
+    await vi.advanceTimersByTimeAsync(130)
+    await wrapper.vm.$nextTick()
+    expect(wrapper.find('[data-testid="quick-filter-count"]').exists()).toBe(false)
+
+    resolveDeferred?.({
+      items: [],
+      totalCount: 0,
+      globalCounts: { all: 2, pinned: 0, image: 1 },
+    })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="quick-filter-count"]').text()).toBe('0 条')
+    expect(wrapper.find('[data-testid="no-results"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('refreshes native globalCounts when a serialized manager mutation runs under an impossible filter', async () => {
+    const db: Array<Record<string, unknown>> = [
+      {
+        id: 'imp-img-1', kind: 'image', title: '截图一', content: '',
+        imageUrl: 'data:image/png;base64,AAAA', imageHash: 'b'.repeat(64),
+        sourceApp: 'SnippingTool', copiedAt: '2026-07-24T04:00:00.000Z',
+        pinned: false, permanent: false, formats: ['image'], searchTerms: [],
+      },
+      {
+        id: 'imp-txt-1', kind: 'text', title: '文本一', content: 'ordinary',
+        sourceApp: 'Notepad', copiedAt: '2026-07-24T03:59:00.000Z',
+        pinned: false, permanent: false, formats: ['text'], searchTerms: [],
+      },
+    ]
+
+    historyMocks.queryNativeHistory.mockReset().mockImplementation(async (query) => {
+      const requestedKinds = Array.isArray(query.kinds) ? query.kinds : []
+      const matched = db.filter((item) => (
+        requestedKinds.length === 0 || requestedKinds.includes(item.kind)
+      ))
+      const limit = Number(query.limit ?? 50)
+      const summaries = matched.slice(0, limit).map((item) => {
+        const { imageUrl: _imageUrl, ...summary } = item
+        return { ...summary, searchTerms: [], payloadLoaded: false }
+      })
+      return {
+        items: summaries,
+        totalCount: matched.length,
+        globalCounts: {
+          all: db.length,
+          pinned: db.filter((item) => item.pinned === true).length,
+          image: db.filter((item) => item.kind === 'image').length,
+        },
+      }
+    })
+    historyMocks.saveNativeHistorySnippet.mockImplementationOnce(async (draft) => {
+      const created = {
+        id: 'snippet-impossible',
+        kind: draft.kind,
+        title: draft.title,
+        content: draft.content,
+        sourceApp: 'QuickPaste',
+        copiedAt: '2026-07-24T04:05:00.000Z',
+        updatedAt: '2026-07-24T04:05:00.000Z',
+        pinned: false,
+        permanent: true,
+        formats: ['text'],
+        searchTerms: [],
+        payloadLoaded: true,
+      }
+      db.unshift(created)
+      return created
+    })
+
+    const wrapper = mount(App, { attachTo: document.body })
+    await flushPromises()
+    await wrapper.get('[data-testid="open-library"]').trigger('click')
+    await flushPromises()
+
+    // Enter mutually exclusive manager filter: Images section + Text kind (descriptor.impossible === true).
+    await wrapper.get('[data-testid="library-section-images"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="manager-kind-text"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="library-section-all"] span').text()).toBe('2')
+    expect(wrapper.get('[data-testid="library-section-images"] span').text()).toBe('1')
+
+    // Creating a permanent snippet under the impossible filter must still refresh sidebar globalCounts (2 -> 3).
+    await wrapper.get('[data-testid="new-snippet"]').trigger('click')
+    await wrapper.get('[data-testid="snippet-title"]').setValue('新永久片段')
+    await wrapper.get('[data-testid="snippet-content"]').setValue('snippet body')
+    await wrapper.get('[data-testid="snippet-save"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="library-section-all"] span').text()).toBe('3')
+    expect(wrapper.get('[data-testid="library-section-pinned"] span').text()).toBe('0')
+    expect(wrapper.get('[data-testid="library-section-images"] span').text()).toBe('1')
+    wrapper.unmount()
   })
 })

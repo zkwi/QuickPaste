@@ -12,6 +12,7 @@ import {
 import {
   isValidHistoryCursor,
   normalizeHistoryQuery,
+  type HistoryGlobalCounts,
   type HistoryPage,
   type HistoryQuery,
 } from '../domain/historyQuery'
@@ -503,13 +504,35 @@ function parseHistorySummary(value: unknown): ClipboardItemSummary | null {
   }
 }
 
+function parseHistoryGlobalCounts(value: unknown): HistoryGlobalCounts | null {
+  if (!isRecord(value)
+    || !hasExactKeys(value, ['all', 'pinned', 'image'])
+    || !isSafeUnsignedInteger(value.all)
+    || !isSafeUnsignedInteger(value.pinned)
+    || !isSafeUnsignedInteger(value.image)
+    || value.pinned > value.all
+    || value.image > value.all) return null
+  return {
+    all: value.all,
+    pinned: value.pinned,
+    image: value.image,
+  }
+}
+
 function parseHistoryPage(value: unknown): HistoryPage | null {
   if (!isRecord(value)
-    || Object.keys(value).some((key) => !['items', 'nextCursor', 'totalCount'].includes(key))
+    || Object.keys(value).some((key) => !['items', 'nextCursor', 'totalCount', 'globalCounts'].includes(key))
     || !Array.isArray(value.items)
     || !Number.isSafeInteger(value.totalCount)
     || (value.totalCount as number) < value.items.length
     || (value.nextCursor !== undefined && !isValidHistoryCursor(value.nextCursor))) return null
+
+  let globalCounts: HistoryGlobalCounts | undefined
+  if (value.globalCounts !== undefined) {
+    const parsedCounts = parseHistoryGlobalCounts(value.globalCounts)
+    if (!parsedCounts || (value.totalCount as number) > parsedCounts.all) return null
+    globalCounts = parsedCounts
+  }
 
   const items: ClipboardItemSummary[] = []
   const ids = new Set<string>()
@@ -523,6 +546,7 @@ function parseHistoryPage(value: unknown): HistoryPage | null {
     items,
     ...(typeof value.nextCursor === 'string' ? { nextCursor: value.nextCursor } : {}),
     totalCount: value.totalCount as number,
+    ...(globalCounts ? { globalCounts } : {}),
   }
 }
 

@@ -730,3 +730,31 @@ export function formatRelativeTime(
 
   return formatShortDate(timestamp, locale)
 }
+
+const exactTimestampFormatters = new Map<'zh-CN' | 'en-US', Intl.DateTimeFormat>()
+
+export function formatExactTimestamp(
+  value: string,
+  locale: 'zh-CN' | 'en-US' = 'zh-CN',
+): string {
+  const timestamp = new Date(value)
+  if (Number.isNaN(timestamp.getTime())) return ''
+  if (locale === 'en-US') {
+    let formatter = exactTimestampFormatters.get(locale)
+    if (!formatter) {
+      formatter = new Intl.DateTimeFormat('en-US', {
+        year: 'numeric',
+        month: 'short',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: false,
+      })
+      exactTimestampFormatters.set(locale, formatter)
+    }
+    return formatter.format(timestamp)
+  }
+  const pad = (part: number) => String(part).padStart(2, '0')
+  return `${timestamp.getFullYear()}-${pad(timestamp.getMonth() + 1)}-${pad(timestamp.getDate())} ${pad(timestamp.getHours())}:${pad(timestamp.getMinutes())}:${pad(timestamp.getSeconds())}`
+}

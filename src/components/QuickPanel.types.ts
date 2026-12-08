@@ -31,6 +31,7 @@ export interface QuickPanelState {
   windowActionInFlight: boolean
   query: string
   searchLoading: boolean
+  quickQueryPending: boolean
   quickSourceFilter: string
   permanentSearch: boolean
   sourceSuggestions: string[]
@@ -52,6 +53,7 @@ export interface QuickPanelState {
   nativeHistoryNextCursor?: string
   nativeHistoryPageLoading: boolean
   itemsCount: number
+  quickEmptyCategory: { icon: Component; title: string; hint: string } | null
   relativeTimeNow: Date
   locale: Locale
 }
@@ -61,5 +63,5 @@ export interface QuickPanelHelpers {
   kindIcon: (kind: ClipKind) => Component
   clipResultId: (id: string) => string
   directPasteAriaShortcuts: (index: number) => string | undefined
-  directPasteLabel: (index: number) => string
+  directPasteLabel: (index: number, modifier?: 'Alt' | 'Ctrl') => string
 }

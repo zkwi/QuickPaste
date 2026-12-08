@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Bookmark, CircleHelp, Database, Eye, Keyboard, LayoutList, LoaderCircle, Minus, Moon, PanelTopClose, PanelTopOpen, Pin, Search, Settings2, ShieldCheck, Sun, X } from 'lucide-vue-next'
-import { formatRelativeTime, type ClipboardItem, type ClipKindFilter } from '../domain/clipboard'
+import { formatExactTimestamp, formatRelativeTime, type ClipboardItem, type ClipKindFilter } from '../domain/clipboard'
 import { displayShortcut } from '../domain/shortcut'
 import type { WindowAction } from '../platform/window'
 import ClipImageThumbnail from './ClipImageThumbnail.vue'
@@ -43,7 +43,20 @@ const searchHelpOpen = ref(false)
 const searchHelpToggle = ref<HTMLButtonElement | null>(null)
 const searchHelp = ref<HTMLElement | null>(null)
 const hoverPreviewTop = ref(false)
-const directShortcutsRevealed = ref(false)
+const directShortcutModifier = ref<'Alt' | 'Ctrl' | null>(null)
+const directShortcutsRevealed = computed(() => directShortcutModifier.value !== null)
+const showFilterResultCount = computed(() => (
+  props.state.historyState === 'ready'
+  && !props.state.quickQueryPending
+  && (props.state.activeFilter !== 'all'
+    || Boolean(props.state.query.trim())
+    || Boolean(props.state.quickSourceFilter))
+))
+const quickResultCount = computed(() => (
+  props.state.nativeRuntime
+    ? props.state.nativeHistoryTotalCount
+    : props.state.visibleItems.length
+))
 const HOVER_PREVIEW_DELAY_MS = 400
 const HOVER_PREVIEW_TEXT_LIMIT = 4_096
 const AUTO_LOAD_THRESHOLD_PX = 120
@@ -53,17 +66,19 @@ let pendingHoverClipId: string | null = null
 
 function updateDirectShortcutsRevealed(event: KeyboardEvent) {
   if (props.state.inert || props.state.previewActive) {
-    directShortcutsRevealed.value = false
+    directShortcutModifier.value = null
     return
   }
   const onlyAlt = event.altKey && !event.ctrlKey && !event.shiftKey && !event.metaKey
   const onlyCtrl = event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey
   const isModifierKey = event.key === 'Alt' || event.key === 'Control'
-  directShortcutsRevealed.value = isModifierKey && (onlyAlt || onlyCtrl)
+  if (isModifierKey && onlyCtrl) directShortcutModifier.value = 'Ctrl'
+  else if (isModifierKey && onlyAlt) directShortcutModifier.value = 'Alt'
+  else directShortcutModifier.value = null
 }
 
 function clearDirectShortcutsRevealed() {
-  directShortcutsRevealed.value = false
+  directShortcutModifier.value = null
 }
 
 function handleWindowBlur() {
@@ -241,7 +256,7 @@ function activateClip(event: MouseEvent, clip: ClipboardItem) {
       </div>
       <div v-if="searchHelpOpen" id="quick-search-help" ref="searchHelp" data-testid="quick-search-help" class="quick-search-help" role="note">
         <strong>{{ helpers.t('searchHelpTitle') }}</strong>
-        <dl><div><dt>@</dt><dd>{{ helpers.t('searchHelpSource') }}</dd></div><div><dt>;</dt><dd>{{ helpers.t('searchHelpSnippets') }}</dd></div><div><dt>Space</dt><dd>{{ helpers.t('searchHelpPreview') }}</dd></div><div><dt>Enter</dt><dd>{{ helpers.t('searchHelpPaste') }}</dd></div><div><dt>Ctrl+C</dt><dd>{{ helpers.t('searchHelpCopy') }}</dd></div><div><dt>Del</dt><dd>{{ helpers.t('searchHelpDelete') }}</dd></div><div><dt>Alt + 1…0</dt><dd>{{ helpers.t('searchHelpDirectPaste') }}</dd></div></dl>
+        <dl><div><dt>@</dt><dd>{{ helpers.t('searchHelpSource') }}</dd></div><div><dt>;</dt><dd>{{ helpers.t('searchHelpSnippets') }}</dd></div><div><dt>Space</dt><dd>{{ helpers.t('searchHelpPreview') }}</dd></div><div><dt>Enter</dt><dd>{{ helpers.t('searchHelpPaste') }}</dd></div><div><dt>Ctrl+C</dt><dd>{{ helpers.t('searchHelpCopy') }}</dd></div><div><dt>Del</dt><dd>{{ helpers.t('searchHelpDelete') }}</dd></div><div><dt>Ctrl+Tab</dt><dd>{{ helpers.t('searchHelpSwitchFilter') }}</dd></div><div><dt>Alt + 1…0</dt><dd>{{ helpers.t('searchHelpDirectPaste') }}</dd></div></dl>
       </div>
       <div v-if="state.sourceSuggestions.length" id="source-suggestions" data-testid="source-suggestions" class="source-suggestions" role="listbox" :aria-label="helpers.t('sourceSuggestions')">
         <button v-for="(sourceApp, index) in state.sourceSuggestions" :id="`source-suggestion-${index}`" :key="sourceApp" :data-testid="`source-suggestion-${index}`" type="button" role="option" :aria-selected="state.sourceSuggestionIndex === index" :class="{ selected: state.sourceSuggestionIndex === index }" @mousedown.prevent @click="emit('selectSource', sourceApp)"><SourceAppIcon class="source-suggestion-icon" :source="sourceApp" /> <span>{{ sourceApp }}</span><kbd v-if="state.sourceSuggestionIndex === index">Enter</kbd></button>
@@ -250,6 +265,7 @@ function activateClip(event: MouseEvent, clip: ClipboardItem) {
 
     <nav class="filter-strip" :aria-label="helpers.t('contentTypes')">
       <button v-for="(filter, index) in state.filters" :key="filter.id" :data-testid="`filter-${filter.id}`" class="filter-chip" :class="{ active: state.activeFilter === filter.id }" type="button" :tabindex="state.activeFilter === filter.id ? 0 : -1" :aria-pressed="state.activeFilter === filter.id" @click="emit('setFilter', filter.id)" @keydown="emit('filterKeydown', $event, index)">{{ filter.label }}<span v-if="filter.id === 'pinned'" class="chip-count">{{ state.pinnedCount }}</span></button>
+      <span v-if="showFilterResultCount" data-testid="quick-filter-count" class="filter-result-count" aria-hidden="true">{{ helpers.t('quickResultCount', { count: quickResultCount }) }}</span>
     </nav>
 
     <Transition name="notice">
@@ -270,7 +286,7 @@ function activateClip(event: MouseEvent, clip: ClipboardItem) {
                 v-for="(row, index) in state.visibleRows"
                 :id="helpers.clipResultId(row.clip.id)"
                 :key="row.clip.id"
-                v-memo="[row, state.selectedId === row.clip.id, index < 10 ? index : -1, state.singleClickPaste, state.relativeTimeNow, state.locale]"
+                v-memo="[row, state.selectedId === row.clip.id, index < 10 ? index : -1, index < 10 ? directShortcutModifier : null, state.singleClickPaste, state.relativeTimeNow, state.locale]"
                 :data-clip-id="row.clip.id"
                 class="clip-row"
                 :class="{ 'is-selected': state.selectedId === row.clip.id }"
@@ -280,10 +296,10 @@ function activateClip(event: MouseEvent, clip: ClipboardItem) {
                 @mouseleave="clearHoverPreview"
               >
                 <button class="clip-primary" type="button" :tabindex="state.selectedId === row.clip.id ? 0 : -1" :aria-keyshortcuts="helpers.directPasteAriaShortcuts(index)" @mousedown.left.prevent @click="activateClip($event, row.clip)" @dblclick="!state.singleClickPaste && emit('useClip', row.clip)">
-                  <span v-if="index < 10" class="quick-number" aria-hidden="true">{{ helpers.directPasteLabel(index) }}</span>
+                  <span v-if="index < 10" class="quick-number" aria-hidden="true">{{ helpers.directPasteLabel(index, directShortcutModifier ?? 'Alt') }}</span>
                   <span class="kind-icon" :style="{ '--source-color': row.clip.color }"><ClipImageThumbnail v-if="row.clip.kind === 'image'" :clip-id="row.clip.id" :image-url="row.clip.imageUrl" :image-hash="row.clip.imageHash" /><component v-else :is="helpers.kindIcon(row.clip.kind)" :size="18" /></span>
                   <span class="clip-copy"><span class="clip-content"><span class="clip-content-text"><template v-for="(segment, segmentIndex) in row.contentSegments" :key="`content-${segmentIndex}`"><mark v-if="segment.matched" class="search-highlight">{{ segment.text }}</mark><template v-else>{{ segment.text }}</template></template></span><span v-if="row.badgeKind === 'ocr'" class="ocr-match">{{ row.badgeText }}</span><span v-else-if="row.badgeKind === 'phonetic'" class="phonetic-match">{{ row.badgeText }}</span><span v-else-if="row.badgeKind === 'ocrStatus'" class="ocr-status compact">{{ row.badgeText }}</span><span v-if="row.missingFilesLabel" :data-testid="`quick-file-availability-${row.clip.id}`" class="file-availability">{{ row.missingFilesLabel }}</span></span></span>
-                  <span class="clip-meta"><span class="source-app"><SourceAppIcon class="app-dot" :source="row.clip.sourceApp" :icon="row.clip.sourceAppIcon" :fallback-color="row.clip.color" /><span class="source-name"><template v-for="(segment, segmentIndex) in row.sourceSegments" :key="`source-${segmentIndex}`"><mark v-if="segment.matched" class="search-highlight">{{ segment.text }}</mark><template v-else>{{ segment.text }}</template></template></span></span><span class="clip-time"><span>{{ formatRelativeTime(row.clip.copiedAt, state.relativeTimeNow, state.locale) }}</span><span v-if="row.clip.permanent" :data-testid="`quick-permanent-indicator-${row.clip.id}`" class="clip-status-icon permanent" aria-hidden="true"><Bookmark :size="10" fill="currentColor" /></span><span v-if="row.clip.pinned" :data-testid="`quick-pinned-indicator-${row.clip.id}`" class="clip-status-icon pinned" aria-hidden="true"><Pin :size="10" fill="currentColor" /></span></span></span>
+                  <span class="clip-meta"><span class="source-app"><SourceAppIcon class="app-dot" :source="row.clip.sourceApp" :icon="row.clip.sourceAppIcon" :fallback-color="row.clip.color" /><span class="source-name"><template v-for="(segment, segmentIndex) in row.sourceSegments" :key="`source-${segmentIndex}`"><mark v-if="segment.matched" class="search-highlight">{{ segment.text }}</mark><template v-else>{{ segment.text }}</template></template></span></span><span class="clip-time" :title="formatExactTimestamp(row.clip.copiedAt, state.locale) || undefined"><span>{{ formatRelativeTime(row.clip.copiedAt, state.relativeTimeNow, state.locale) }}</span><span v-if="row.clip.permanent" :data-testid="`quick-permanent-indicator-${row.clip.id}`" class="clip-status-icon permanent" aria-hidden="true"><Bookmark :size="10" fill="currentColor" /></span><span v-if="row.clip.pinned" :data-testid="`quick-pinned-indicator-${row.clip.id}`" class="clip-status-icon pinned" aria-hidden="true"><Pin :size="10" fill="currentColor" /></span></span></span>
                 </button>
                 <div class="row-actions">
                   <button :data-testid="`preview-clip-${row.clip.id}`" type="button" :tabindex="state.selectedId === row.clip.id ? 0 : -1" :aria-label="helpers.t('previewWithShortcut')" :title="helpers.t('previewWithShortcut')" @focus="emit('selectClip', row.clip.id)" @pointerdown="emit('selectClip', row.clip.id)" @click="emit('previewClip', row.clip.id)"><Eye :size="15" /></button>
@@ -293,8 +309,11 @@ function activateClip(event: MouseEvent, clip: ClipboardItem) {
               <button v-if="state.nativeRuntime && state.nativeHistoryNextCursor" data-testid="history-load-more" class="secondary-button history-load-more" type="button" :disabled="state.nativeHistoryPageLoading" @click="emit('loadMore')">{{ state.nativeHistoryPageLoading ? helpers.t('loadingMoreHistory') : helpers.t('loadMoreHistory') }}</button>
             </div>
           </template>
-          <div v-else-if="state.itemsCount === 0 && !state.query && state.activeFilter === 'all'" data-testid="empty-history" class="empty-state"><span class="empty-symbol"><Database :size="25" /></span><h2>{{ helpers.t('emptyHistory') }}</h2><p>{{ helpers.t('emptyHistoryHint') }}</p></div>
-          <div v-else data-testid="no-results" class="empty-state"><span class="empty-symbol"><Search :size="25" /></span><h2>{{ helpers.t('noResults') }}</h2><p>{{ helpers.t('noResultsHint') }}</p><button class="secondary-button" type="button" @click="emit('clearSearch', true)">{{ helpers.t('clearFilters') }}</button></div>
+          <template v-else-if="!state.quickQueryPending">
+            <div v-if="state.itemsCount === 0 && !state.query && !state.quickSourceFilter && state.activeFilter === 'all'" data-testid="empty-history" class="empty-state"><span class="empty-symbol"><Database :size="25" /></span><h2>{{ helpers.t('emptyHistory') }}</h2><p>{{ helpers.t('emptyHistoryHint') }}</p></div>
+            <div v-else-if="state.quickEmptyCategory" data-testid="empty-category" class="empty-state"><span class="empty-symbol"><component :is="state.quickEmptyCategory.icon" :size="25" /></span><h2>{{ state.quickEmptyCategory.title }}</h2><p>{{ state.quickEmptyCategory.hint }}</p><button class="secondary-button" type="button" @click="emit('setFilter', 'all')">{{ helpers.t('viewAllHistory') }}</button></div>
+            <div v-else data-testid="no-results" class="empty-state"><span class="empty-symbol"><Search :size="25" /></span><h2>{{ helpers.t('noResults') }}</h2><p>{{ helpers.t('noResultsHint') }}</p><button class="secondary-button" type="button" @click="emit('clearSearch', true)">{{ helpers.t('clearFilters') }}</button></div>
+          </template>
         </div>
       </Transition>
       <Transition name="hover-preview">

@@ -52,6 +52,7 @@ pub(crate) const HISTORY_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30
 pub(crate) const STARTUP_BACKGROUND_VERIFY_DELAY: Duration = Duration::from_secs(3);
 const FTS_INCREMENTAL_MERGE_WRITES: i64 = 50;
 const FTS_INCREMENTAL_MERGE_PAGES: i64 = 200;
+const WAL_PASSIVE_CHECKPOINT_WRITES: i64 = 25;
 const RESTORE_STAGING_PREFIX: &str = ".quickpaste-restore-";
 const RESTORE_STAGING_SUFFIX: &str = ".sqlite3";
 const HISTORY_RECOVERY_NOTICE_FILE: &str = "history-recovery-notice.json";
@@ -292,6 +293,14 @@ impl Default for HistoryQuery {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryGlobalCounts {
+    pub all: usize,
+    pub pinned: usize,
+    pub image: usize,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryPage {
@@ -299,6 +308,8 @@ pub struct HistoryPage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
     pub total_count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub global_counts: Option<HistoryGlobalCounts>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -608,6 +619,12 @@ fn configure_history_database_connection_typed(
     connection: &rusqlite::Connection,
 ) -> rusqlite::Result<()> {
     connection.busy_timeout(HISTORY_DATABASE_BUSY_TIMEOUT)?;
+    configure_history_database_pragmas_typed(connection)
+}
+
+fn configure_history_database_pragmas_typed(
+    connection: &rusqlite::Connection,
+) -> rusqlite::Result<()> {
     // Windows 上避免开启 mmap_size，防止隔离重命名或备份时产生映射文件锁竞争。
     connection.execute_batch(
         "PRAGMA synchronous = NORMAL;
@@ -725,6 +742,7 @@ fn initialize_history_database_classified(
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(HistoryInitializationFailure::sqlite)?;
     if application_id == APPLICATION_ID && version == SCHEMA_VERSION {
+        ensure_v14_query_indexes(connection)?;
         return Ok(());
     }
     if application_id != 0 && application_id != APPLICATION_ID {
@@ -1261,6 +1279,11 @@ fn migrate_to_v14(transaction: &Transaction<'_>) -> Result<(), HistoryInitializa
     transaction.execute_batch(
         "CREATE INDEX IF NOT EXISTS clip_search_short_terms_clip_id
            ON clip_search_short_terms(clip_id);
+         CREATE INDEX IF NOT EXISTS clips_permanent_age
+           ON clips(copied_at DESC, id DESC)
+           WHERE permanent = 1;
+         CREATE INDEX IF NOT EXISTS clips_kind_age
+           ON clips(kind, copied_at DESC, id DESC);
          CREATE TABLE IF NOT EXISTS history_meta (
            singleton INTEGER PRIMARY KEY NOT NULL CHECK(singleton = 1),
            clean_shutdown INTEGER NOT NULL DEFAULT 0 CHECK(clean_shutdown IN (0, 1)),
@@ -1272,6 +1295,33 @@ fn migrate_to_v14(transaction: &Transaction<'_>) -> Result<(), HistoryInitializa
          INSERT OR IGNORE INTO history_meta(
            singleton, clean_shutdown, verified_schema_version, verified_revision
          ) VALUES (1, 0, 0, -1);",
+    )?;
+    Ok(())
+}
+
+fn ensure_v14_query_indexes(connection: &Connection) -> Result<(), HistoryInitializationFailure> {
+    let (has_clips, index_count) = connection.query_row(
+        "SELECT
+             COALESCE(SUM(CASE WHEN type = 'table' AND name = 'clips' THEN 1 ELSE 0 END), 0),
+             COALESCE(SUM(CASE WHEN type = 'index' AND name IN (
+                 'clips_permanent_age',
+                 'clips_kind_age'
+             ) THEN 1 ELSE 0 END), 0)
+         FROM sqlite_master
+         WHERE (type = 'table' AND name = 'clips')
+            OR (type = 'index' AND name IN ('clips_permanent_age', 'clips_kind_age'))",
+        [],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+    )?;
+    if has_clips == 0 || index_count == 2 {
+        return Ok(());
+    }
+    connection.execute_batch(
+        "CREATE INDEX IF NOT EXISTS clips_permanent_age
+           ON clips(copied_at DESC, id DESC)
+           WHERE permanent = 1;
+         CREATE INDEX IF NOT EXISTS clips_kind_age
+           ON clips(kind, copied_at DESC, id DESC);",
     )?;
     Ok(())
 }
@@ -1746,6 +1796,13 @@ pub(crate) fn apply_history_mutation(
     mutation: HistoryMutation,
 ) -> Result<HistoryMutationResult, String> {
     initialize_history_database(connection)?;
+    apply_history_mutation_initialized(connection, mutation)
+}
+
+fn apply_history_mutation_initialized(
+    connection: &mut Connection,
+    mutation: HistoryMutation,
+) -> Result<HistoryMutationResult, String> {
     let delete_ids = mutation.delete_ids.into_iter().collect::<BTreeSet<_>>();
     let mut prepared_upserts = Vec::with_capacity(mutation.upserts.len());
     for raw_item in mutation.upserts {
@@ -4208,6 +4265,7 @@ fn safe_batch_count(value: usize) -> Result<u64, String> {
     Ok(count)
 }
 
+#[cfg(test)]
 pub(crate) fn apply_history_batch(
     connection: &mut Connection,
     target: BatchTarget,
@@ -4216,10 +4274,32 @@ pub(crate) fn apply_history_batch(
     apply_history_batch_with_hook(connection, target, action, |_| Ok(()))
 }
 
+#[cfg(test)]
 fn apply_history_batch_with_hook<F>(
     connection: &mut Connection,
     target: BatchTarget,
     action: BatchAction,
+    after_changed_row: F,
+) -> Result<BatchResult, String>
+where
+    F: FnMut(usize) -> Result<(), String>,
+{
+    apply_history_batch_with_options(connection, target, action, true, after_changed_row)
+}
+
+fn apply_history_batch_initialized(
+    connection: &mut Connection,
+    target: BatchTarget,
+    action: BatchAction,
+) -> Result<BatchResult, String> {
+    apply_history_batch_with_options(connection, target, action, false, |_| Ok(()))
+}
+
+fn apply_history_batch_with_options<F>(
+    connection: &mut Connection,
+    target: BatchTarget,
+    action: BatchAction,
+    ensure_initialized: bool,
     mut after_changed_row: F,
 ) -> Result<BatchResult, String>
 where
@@ -4235,7 +4315,9 @@ where
             pruned_ids: Vec::new(),
         });
     }
-    initialize_history_database(connection)?;
+    if ensure_initialized {
+        initialize_history_database(connection)?;
+    }
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|error| error.to_string())?;
@@ -4438,14 +4520,52 @@ where
     let query = normalize_history_query(query)?;
     let cursor = query.cursor.as_deref().map(decode_cursor).transpose()?;
     let (from, predicate, parameters) = history_query_predicate(&query);
-    let count_sql = format!("SELECT COUNT(*) FROM {from} WHERE {predicate}");
-    let total_count = connection
-        .query_row(&count_sql, params_from_iter(parameters.iter()), |row| {
-            row.get::<_, i64>(0)
+    let query_global_counts = |connection: &Connection| -> Result<HistoryGlobalCounts, String> {
+        let (all, pinned, image) = connection
+            .query_row(
+                "SELECT COUNT(*),
+                        COALESCE(SUM(CASE WHEN pinned = 1 THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN kind = 'image' THEN 1 ELSE 0 END), 0)
+                 FROM clips",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(HistoryGlobalCounts {
+            all: usize::try_from(all).map_err(|error| error.to_string())?,
+            pinned: usize::try_from(pinned).map_err(|error| error.to_string())?,
+            image: usize::try_from(image).map_err(|error| error.to_string())?,
         })
-        .map_err(|error| error.to_string())?;
-    let total_count = u64::try_from(total_count).map_err(|error| error.to_string())?;
-    after_count();
+    };
+    let (total_count, global_counts) =
+        if cursor.is_none() && from == "clips" && predicate == "1 = 1" && parameters.is_empty() {
+            // 无筛选首页直接复用单条全局聚合查询，同时得到 total_count 与 global_counts。
+            let counts = query_global_counts(connection)?;
+            let total = u64::try_from(counts.all).map_err(|error| error.to_string())?;
+            after_count();
+            (total, Some(counts))
+        } else {
+            let count_sql = format!("SELECT COUNT(*) FROM {from} WHERE {predicate}");
+            let total_count = connection
+                .query_row(&count_sql, params_from_iter(parameters.iter()), |row| {
+                    row.get::<_, i64>(0)
+                })
+                .map_err(|error| error.to_string())?;
+            let total_count = u64::try_from(total_count).map_err(|error| error.to_string())?;
+            after_count();
+            let global_counts = if cursor.is_none() {
+                Some(query_global_counts(connection)?)
+            } else {
+                None
+            };
+            (total_count, global_counts)
+        };
 
     let mut list_predicate = predicate;
     let mut list_parameters = parameters;
@@ -4497,6 +4617,7 @@ where
         items,
         next_cursor,
         total_count,
+        global_counts,
     })
 }
 
@@ -4618,20 +4739,40 @@ pub(crate) fn get_storage_stats(connection: &Connection) -> Result<StorageStats,
     let mut stats = connection
         .query_row(
             "SELECT
-                 (SELECT COUNT(*) FROM clips),
-                 (SELECT COUNT(*) FROM clips WHERE pinned = 1),
-                 (SELECT COUNT(*) FROM clips WHERE permanent = 1),
-                 COALESCE((SELECT SUM(length(data)) FROM clip_formats WHERE format = 'image'), 0),
-                 COALESCE((SELECT SUM(length(data)) FROM clip_formats
-                           WHERE format IN ('html', 'rtf')), 0),
-                 (SELECT COUNT(*) FROM clips WHERE kind = 'file'),
-                 COALESCE((SELECT SUM(logical_bytes) FROM clips), 0),
-                 (SELECT MIN(copied_at) FROM clips),
-                 (SELECT MAX(copied_at) FROM clips),
-                 max_records,
-                 max_image_bytes,
-                 retention_days
-             FROM history_settings WHERE singleton = 1",
+                 c.record_count,
+                 c.pinned_count,
+                 c.permanent_count,
+                 f.image_bytes,
+                 f.rich_format_bytes,
+                 c.file_record_count,
+                 c.logical_bytes,
+                 c.oldest_copied_at,
+                 c.newest_copied_at,
+                 s.max_records,
+                 s.max_image_bytes,
+                 s.retention_days
+             FROM history_settings AS s
+             CROSS JOIN (
+                 SELECT
+                     COUNT(*) AS record_count,
+                     COALESCE(SUM(CASE WHEN pinned = 1 THEN 1 ELSE 0 END), 0) AS pinned_count,
+                     COALESCE(SUM(CASE WHEN permanent = 1 THEN 1 ELSE 0 END), 0) AS permanent_count,
+                     COALESCE(SUM(CASE WHEN kind = 'file' THEN 1 ELSE 0 END), 0) AS file_record_count,
+                     COALESCE(SUM(logical_bytes), 0) AS logical_bytes,
+                     MIN(copied_at) AS oldest_copied_at,
+                     MAX(copied_at) AS newest_copied_at
+                 FROM clips
+             ) AS c
+             CROSS JOIN (
+                 SELECT
+                     COALESCE(SUM(CASE WHEN format = 'image' THEN length(data) ELSE 0 END), 0)
+                       AS image_bytes,
+                     COALESCE(SUM(CASE WHEN format IN ('html', 'rtf') THEN length(data) ELSE 0 END), 0)
+                       AS rich_format_bytes
+                 FROM clip_formats
+                 WHERE format IN ('image', 'html', 'rtf')
+             ) AS f
+             WHERE s.singleton = 1",
             [],
             |row| {
                 Ok(StorageStats {
@@ -5230,7 +5371,7 @@ fn open_history_database_once_detailed(
             HistoryReadOnlyReason::Incompatible,
         ));
     }
-    configure_history_database_connection_typed(&connection)
+    configure_history_database_pragmas_typed(&connection)
         .map_err(|error| classify_sqlite_error(&error))?;
 
     let needs_migration = application_id != APPLICATION_ID || schema_version != SCHEMA_VERSION;
@@ -5239,6 +5380,7 @@ fn open_history_database_once_detailed(
             let current_revision = validate_current_history_contract_structural(&connection)
                 .map_err(|failure| failure.open_failure())?;
             if current_revision == verified_revision {
+                ensure_v14_query_indexes(&connection).map_err(|failure| failure.open_failure())?;
                 // 打开即清除 clean_shutdown，确保后续异常崩溃/强退在下次启动走完整同步校验。
                 clear_clean_shutdown_flag(&connection)
                     .map_err(|error| classify_sqlite_error(&error))?;
@@ -5250,17 +5392,23 @@ fn open_history_database_once_detailed(
         }
     }
 
-    match quick_check_is_ok(&connection) {
-        Ok(true) => {}
-        Ok(false) => {
-            return Err(HistoryOpenFailure::ConfirmedCorruption(
-                RecoveryReason::Corrupt,
-            ))
+    if path_exists {
+        match quick_check_is_ok(&connection) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(HistoryOpenFailure::ConfirmedCorruption(
+                    RecoveryReason::Corrupt,
+                ))
+            }
+            Err(error) => return Err(classify_sqlite_error(&error)),
         }
-        Err(error) => return Err(classify_sqlite_error(&error)),
     }
-    initialize_history_database_classified(&mut connection)
-        .map_err(|failure| failure.open_failure())?;
+    if needs_migration {
+        initialize_history_database_classified(&mut connection)
+            .map_err(|failure| failure.open_failure())?;
+    } else {
+        ensure_v14_query_indexes(&connection).map_err(|failure| failure.open_failure())?;
+    }
     validate_current_history_contract(&connection).map_err(|failure| failure.open_failure())?;
     if needs_migration {
         match quick_check_is_ok(&connection) {
@@ -6090,6 +6238,7 @@ pub(crate) struct HistoryRuntime {
     source_app_icon_cache: SourceAppIconCache,
     startup_verification: StartupVerificationState,
     last_fts_merge_revision: i64,
+    last_wal_checkpoint_revision: i64,
 }
 
 fn restore_staging_main_name(name: &str) -> Option<String> {
@@ -6162,6 +6311,7 @@ impl HistoryRuntime {
             source_app_icon_cache: SourceAppIconCache::default(),
             startup_verification: StartupVerificationState::Verified,
             last_fts_merge_revision: 0,
+            last_wal_checkpoint_revision: 0,
         })
     }
 
@@ -6173,7 +6323,7 @@ impl HistoryRuntime {
                 Ok((connection, health, verification)) => (Some(connection), health, verification),
                 Err(health) => (None, health, StartupVerificationState::Failed),
             };
-        let last_fts_merge_revision = connection
+        let initial_revision = connection
             .as_ref()
             .and_then(|connection| history_revision(connection).ok())
             .unwrap_or(0);
@@ -6186,7 +6336,8 @@ impl HistoryRuntime {
             pending_cleanup: BTreeMap::new(),
             source_app_icon_cache: SourceAppIconCache::default(),
             startup_verification,
-            last_fts_merge_revision,
+            last_fts_merge_revision: initial_revision,
+            last_wal_checkpoint_revision: initial_revision,
         })
     }
 
@@ -6227,14 +6378,24 @@ impl HistoryRuntime {
             })
             .map(|item| item.source_app.clone())
             .collect::<BTreeSet<_>>();
-        let result =
-            self.with_connection(|connection| apply_history_mutation(connection, mutation));
+        let result = self
+            .with_connection(|connection| apply_history_mutation_initialized(connection, mutation));
         if result.is_ok() {
             for source_app in affected_apps {
                 self.source_app_icon_cache.invalidate(&source_app);
             }
         }
         result
+    }
+
+    pub(crate) fn apply_batch(
+        &mut self,
+        target: BatchTarget,
+        action: BatchAction,
+    ) -> Result<BatchResult, String> {
+        self.with_connection(|connection| {
+            apply_history_batch_initialized(connection, target, action)
+        })
     }
 
     pub(crate) fn clear_ordinary_history(&mut self) -> Result<u64, String> {
@@ -6313,6 +6474,9 @@ impl HistoryRuntime {
             return Ok(false);
         }
         let current_revision = history_revision(connection)?;
+        if current_revision < self.last_fts_merge_revision {
+            self.last_fts_merge_revision = current_revision;
+        }
         if current_revision.saturating_sub(self.last_fts_merge_revision)
             < FTS_INCREMENTAL_MERGE_WRITES
         {
@@ -6328,15 +6492,42 @@ impl HistoryRuntime {
         Ok(true)
     }
 
-    pub(crate) fn prepare_clean_shutdown(&mut self) -> Result<bool, String> {
-        let Some(connection) = self.connection.take() else {
+    pub(crate) fn maybe_checkpoint_wal_passive(&mut self) -> Result<bool, String> {
+        let Some(connection) = self.connection.as_ref() else {
             return Ok(false);
         };
-        self.source_app_icon_cache.clear();
+        if self.health != HistoryHealth::healthy()
+            || self.startup_verification != StartupVerificationState::Verified
+        {
+            return Ok(false);
+        }
+        let current_revision = history_revision(connection)?;
+        if current_revision < self.last_wal_checkpoint_revision {
+            self.last_wal_checkpoint_revision = current_revision;
+        }
+        if current_revision.saturating_sub(self.last_wal_checkpoint_revision)
+            < WAL_PASSIVE_CHECKPOINT_WRITES
+        {
+            return Ok(false);
+        }
+        connection
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|error| error.to_string())?;
+        self.last_wal_checkpoint_revision = current_revision;
+        Ok(true)
+    }
+
+    fn write_clean_shutdown_state(&self, connection: &Connection) -> Result<bool, String> {
         if self.health != HistoryHealth::healthy() {
             return Ok(false);
         }
-        let current_revision = history_revision(&connection)?;
+        let current_revision = history_revision(connection)?;
         let eligible = match self.startup_verification {
             StartupVerificationState::Verified => true,
             StartupVerificationState::PendingBackground { verified_revision } => {
@@ -6366,9 +6557,37 @@ impl HistoryRuntime {
         ) {
             let _ = connection.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
         }
+        Ok(true)
+    }
+
+    pub(crate) fn flush_clean_shutdown_marker(&self) -> Result<bool, String> {
+        let Some(connection) = self.connection.as_ref() else {
+            return Ok(false);
+        };
+        self.write_clean_shutdown_state(connection)
+    }
+
+    pub(crate) fn clear_clean_shutdown_marker(&self) -> Result<(), String> {
+        let Some(connection) = self.connection.as_ref() else {
+            return Ok(());
+        };
+        clear_clean_shutdown_flag(connection).map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn close_after_clean_shutdown(&mut self) {
+        self.source_app_icon_cache.clear();
+        let _ = self.connection.take();
+    }
+
+    pub(crate) fn prepare_clean_shutdown(&mut self) -> Result<bool, String> {
+        let Some(connection) = self.connection.take() else {
+            return Ok(false);
+        };
+        self.source_app_icon_cache.clear();
+        let flushed = self.write_clean_shutdown_state(&connection)?;
         // 显式 drop 关闭连接：移除 -wal/-shm 并阻断退出窗口期内一切后续写入。
         drop(connection);
-        Ok(true)
+        Ok(flushed)
     }
 
     pub(crate) fn create_backup_at(&mut self, destination: &Path) -> Result<BackupResult, String> {
@@ -16556,12 +16775,448 @@ mod tests {
             .maybe_merge_fts_index()
             .expect("fts merge after shutdown is no-op"));
         assert!(!runtime
+            .maybe_checkpoint_wal_passive()
+            .expect("wal checkpoint after shutdown is no-op"));
+        assert!(!runtime
             .prepare_clean_shutdown()
             .expect("second shutdown call is idempotent"));
 
         // 不 drop 旧 runtime 也应能立刻以干净快速通道重新打开，证明句柄与 WAL/SHM 已释放。
         let reopened =
             HistoryRuntime::open(directory.clone()).expect("reopen while old runtime still alive");
+        assert!(matches!(
+            reopened.startup_verification_state(),
+            StartupVerificationState::PendingBackground { .. }
+        ));
+
+        drop(reopened);
+        drop(runtime);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn query_history_returns_authoritative_global_counts_on_first_page_only() {
+        let mut database = Connection::open_in_memory().expect("in-memory database");
+        initialize_history_database(&mut database).expect("initialize database");
+
+        // 空库：首页返回全 0 全局计数。
+        let empty_page = query_history(&database, HistoryQuery::default()).expect("query empty");
+        assert_eq!(
+            empty_page.global_counts,
+            Some(HistoryGlobalCounts {
+                all: 0,
+                pinned: 0,
+                image: 0,
+            })
+        );
+
+        let png_url = rgba_icon_data_url([10, 20, 30, 255]);
+        let png = STANDARD
+            .decode(
+                png_url
+                    .strip_prefix("data:image/png;base64,")
+                    .expect("png url"),
+            )
+            .expect("decode png");
+
+        let mut text_plain = text_item("g-text-1", "2026-07-01T00:01:00.000Z");
+        text_plain.content = "普通文本 alpha".into();
+        let mut text_pinned = text_item("g-text-2", "2026-07-01T00:02:00.000Z");
+        text_pinned.content = "固定文本 beta".into();
+        text_pinned.pinned = true;
+        let mut link_pinned = text_item("g-link-1", "2026-07-01T00:03:00.000Z");
+        link_pinned.kind = "link".into();
+        link_pinned.content = "example.com/gamma".into();
+        link_pinned.pinned = true;
+        let img_ordinary = image_item("g-img-1", "2026-07-01T00:04:00.000Z", &png);
+        let mut img_pinned = image_item("g-img-2", "2026-07-01T00:05:00.000Z", &png);
+        img_pinned.pinned = true;
+
+        apply_history_mutation(
+            &mut database,
+            mutation(
+                vec![
+                    text_plain.clone(),
+                    text_pinned.clone(),
+                    link_pinned.clone(),
+                    img_ordinary.clone(),
+                    img_pinned.clone(),
+                ],
+                CapacityPolicy::default(),
+            ),
+        )
+        .expect("seed mixed clips");
+
+        let expected = HistoryGlobalCounts {
+            all: 5,
+            pinned: 3,
+            image: 2,
+        };
+
+        // 按分类筛选（仅 text）时，total_count 为 2，但 global_counts 仍为全局真实值。
+        let text_page = query_history(
+            &database,
+            HistoryQuery {
+                kinds: vec!["text".into()],
+                ..HistoryQuery::default()
+            },
+        )
+        .expect("query text category");
+        assert_eq!(text_page.total_count, 2);
+        assert_eq!(text_page.global_counts, Some(expected.clone()));
+        let serialized_first = serde_json::to_value(&text_page).expect("serialize first page");
+        assert_eq!(
+            serialized_first.get("globalCounts"),
+            Some(&serde_json::json!({ "all": 5, "pinned": 3, "image": 2 }))
+        );
+
+        // 搜索命中有界子集或 0 条时，global_counts 保持全局真实值不变。
+        let search_hit = query_history(&database, history_query("alpha")).expect("query search");
+        assert_eq!(search_hit.total_count, 1);
+        assert_eq!(search_hit.global_counts, Some(expected.clone()));
+
+        let search_miss =
+            query_history(&database, history_query("完全不存在的关键词")).expect("query miss");
+        assert_eq!(search_miss.total_count, 0);
+        assert_eq!(search_miss.global_counts, Some(expected.clone()));
+
+        // 翻页查询（cursor.is_some()）不返回 globalCounts，同时保留 total_count 语义。
+        let page1 = query_history(
+            &database,
+            HistoryQuery {
+                limit: 2,
+                ..HistoryQuery::default()
+            },
+        )
+        .expect("query page 1");
+        assert_eq!(page1.total_count, 5);
+        assert_eq!(page1.global_counts, Some(expected.clone()));
+        let cursor = page1.next_cursor.expect("page 1 next cursor");
+
+        let page2 = query_history(
+            &database,
+            HistoryQuery {
+                limit: 2,
+                cursor: Some(cursor),
+                ..HistoryQuery::default()
+            },
+        )
+        .expect("query page 2");
+        assert_eq!(page2.total_count, 5);
+        assert_eq!(page2.global_counts, None);
+        let serialized_page2 = serde_json::to_value(&page2).expect("serialize page 2");
+        assert!(
+            serialized_page2.get("globalCounts").is_none(),
+            "cursor page must omit globalCounts"
+        );
+
+        // 取消固定：pinned 减 1。
+        let mut unpinned = text_pinned;
+        unpinned.pinned = false;
+        apply_history_mutation(
+            &mut database,
+            mutation(vec![unpinned], CapacityPolicy::default()),
+        )
+        .expect("unpin text clip");
+        let after_unpin = query_history(
+            &database,
+            HistoryQuery {
+                pinned: Some(true),
+                ..HistoryQuery::default()
+            },
+        )
+        .expect("query pinned after unpin");
+        assert_eq!(after_unpin.total_count, 2);
+        assert_eq!(
+            after_unpin.global_counts,
+            Some(HistoryGlobalCounts {
+                all: 5,
+                pinned: 2,
+                image: 2,
+            })
+        );
+
+        // 删除已固定图片：all、pinned、image 同时减 1。
+        let mut delete_mutation = mutation(Vec::new(), CapacityPolicy::default());
+        delete_mutation.delete_ids = vec!["g-img-2".into()];
+        apply_history_mutation(&mut database, delete_mutation).expect("delete pinned image");
+        let after_delete = query_history(
+            &database,
+            HistoryQuery {
+                kinds: vec!["image".into()],
+                ..HistoryQuery::default()
+            },
+        )
+        .expect("query after delete");
+        assert_eq!(after_delete.total_count, 1);
+        assert_eq!(
+            after_delete.global_counts,
+            Some(HistoryGlobalCounts {
+                all: 4,
+                pinned: 1,
+                image: 1,
+            })
+        );
+
+        // 清空普通历史：仅剩已固定条目（g-link-1）。
+        let removed = clear_ordinary_history(&mut database).expect("clear ordinary history");
+        assert_eq!(removed, 3);
+        let after_clear =
+            query_history(&database, HistoryQuery::default()).expect("query after clear");
+        assert_eq!(after_clear.total_count, 1);
+        assert_eq!(
+            after_clear.global_counts,
+            Some(HistoryGlobalCounts {
+                all: 1,
+                pinned: 1,
+                image: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn v14_query_indexes_accelerate_permanent_and_kind_queries_and_backfill_legacy_v14_dbs() {
+        let directory = temporary_history_directory("v14-query-indexes");
+        let live_path = directory.join("history.sqlite3");
+
+        // 新建库自带两个索引并被 SQLite 查询计划命中（无 SCAN、无 USE TEMP B-TREE）。
+        let mut runtime = HistoryRuntime::open(directory.clone()).expect("open fresh runtime");
+        let mut permanent_clip = text_item("perm-1", "2026-07-01T00:01:00.000Z");
+        permanent_clip.permanent = true;
+        let ordinary_clip = text_item("ord-1", "2026-07-01T00:02:00.000Z");
+        runtime
+            .apply_mutation(mutation(
+                vec![permanent_clip, ordinary_clip],
+                CapacityPolicy::default(),
+            ))
+            .expect("seed clips");
+
+        runtime
+            .with_connection(|connection| {
+                for (sql, expected_index) in [
+                    (
+                        "EXPLAIN QUERY PLAN SELECT id FROM clips WHERE permanent = 1 ORDER BY copied_at DESC, id DESC LIMIT 50",
+                        "clips_permanent_age",
+                    ),
+                    (
+                        "EXPLAIN QUERY PLAN SELECT id FROM clips WHERE kind = 'text' ORDER BY copied_at DESC, id DESC LIMIT 50",
+                        "clips_kind_age",
+                    ),
+                ] {
+                    let mut statement = connection.prepare(sql).map_err(|error| error.to_string())?;
+                    let details = statement
+                        .query_map([], |row| row.get::<_, String>(3))
+                        .map_err(|error| error.to_string())?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|error| error.to_string())?
+                        .join(" | ");
+                    assert!(
+                        details.contains(expected_index),
+                        "expected index {expected_index} in plan `{details}`"
+                    );
+                    assert!(
+                        !details.contains("USE TEMP B-TREE"),
+                        "unexpected temp B-tree sort in plan `{details}`"
+                    );
+                    assert!(
+                        !details.contains("SCAN clips")
+                            || details.contains(&format!("USING COVERING INDEX {expected_index}"))
+                            || details.contains(&format!("USING INDEX {expected_index}")),
+                        "unexpected full table scan in plan `{details}`"
+                    );
+                }
+                Ok(())
+            })
+            .expect("verify query plans");
+
+        assert!(runtime
+            .prepare_clean_shutdown()
+            .expect("clean shutdown before simulating legacy v14"));
+        drop(runtime);
+
+        // 模拟旧版 v0.26.0 v14 库（user_version=14 且 clean_shutdown=1，但尚无这两个新索引）。
+        let legacy_conn = Connection::open(&live_path).expect("open legacy v14 file");
+        legacy_conn
+            .execute_batch(
+                "DROP INDEX clips_permanent_age;
+                 DROP INDEX clips_kind_age;",
+            )
+            .expect("drop new indexes to simulate pre-0.27 v14");
+        drop(legacy_conn);
+
+        // 快启路径应平滑补建两个索引，同时仍走 PendingBackground 且不破坏 history_meta。
+        let mut reopened_fast =
+            HistoryRuntime::open(directory.clone()).expect("fast reopen legacy v14");
+        assert!(matches!(
+            reopened_fast.startup_verification_state(),
+            StartupVerificationState::PendingBackground { .. }
+        ));
+        let index_count: i64 = reopened_fast
+            .with_connection(|connection| {
+                connection
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master
+                         WHERE type = 'index' AND name IN ('clips_permanent_age', 'clips_kind_age')",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(|error| error.to_string())
+            })
+            .expect("count backfilled indexes on fast path");
+        assert_eq!(index_count, 2);
+        drop(reopened_fast);
+
+        // 慢启路径（clean_shutdown=0）同样平滑补建两个索引。
+        let legacy_conn = Connection::open(&live_path).expect("open legacy v14 slow path");
+        legacy_conn
+            .execute_batch(
+                "DROP INDEX clips_permanent_age;
+                 DROP INDEX clips_kind_age;",
+            )
+            .expect("drop new indexes for slow path");
+        drop(legacy_conn);
+
+        let mut reopened_slow =
+            HistoryRuntime::open(directory.clone()).expect("slow reopen legacy v14");
+        assert_eq!(
+            reopened_slow.startup_verification_state(),
+            StartupVerificationState::Verified
+        );
+        let index_count: i64 = reopened_slow
+            .with_connection(|connection| {
+                connection
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master
+                         WHERE type = 'index' AND name IN ('clips_permanent_age', 'clips_kind_age')",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(|error| error.to_string())
+            })
+            .expect("count backfilled indexes on slow path");
+        assert_eq!(index_count, 2);
+
+        drop(reopened_slow);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn runtime_writes_skip_redundant_init_pragmas_and_checkpoint_wal_after_threshold() {
+        thread_local! {
+            static INIT_PRAGMA_HITS: Cell<usize> = const { Cell::new(0) };
+        }
+        fn trace_init_pragmas(event: TraceEvent<'_>) {
+            let TraceEvent::Stmt(_, statement) = event else {
+                return;
+            };
+            if statement.contains("PRAGMA application_id")
+                || statement.contains("PRAGMA user_version")
+                || statement.contains("PRAGMA foreign_keys")
+            {
+                INIT_PRAGMA_HITS.with(|count| count.set(count.get() + 1));
+            }
+        }
+
+        let directory = temporary_history_directory("skip-pragmas-and-wal-checkpoint");
+        let mut runtime = HistoryRuntime::open(directory.clone()).expect("open runtime");
+        runtime
+            .with_connection(|connection| {
+                connection
+                    .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace_init_pragmas))
+                    .map_err(|error| error.to_string())
+            })
+            .expect("start pragma trace");
+
+        INIT_PRAGMA_HITS.with(|count| count.set(0));
+        for index in 0..WAL_PASSIVE_CHECKPOINT_WRITES {
+            let item = text_item(
+                &format!("wal-{index}"),
+                &format!("2026-07-01T00:00:{:02}.000Z", index % 60),
+            );
+            runtime
+                .apply_mutation(mutation(vec![item], CapacityPolicy::default()))
+                .expect("apply mutation on initialized runtime");
+            if index + 1 < WAL_PASSIVE_CHECKPOINT_WRITES {
+                assert!(!runtime
+                    .maybe_checkpoint_wal_passive()
+                    .expect("skip checkpoint below threshold"));
+            }
+        }
+        runtime
+            .apply_batch(
+                BatchTarget::Ids {
+                    ids: vec!["wal-0".into()],
+                },
+                BatchAction::SetPinned { pinned: true },
+            )
+            .expect("apply batch on initialized runtime");
+
+        runtime
+            .with_connection(|connection| {
+                connection
+                    .trace_v2(
+                        TraceEventCodes::SQLITE_TRACE_STMT,
+                        None::<fn(TraceEvent<'_>)>,
+                    )
+                    .map_err(|error| error.to_string())
+            })
+            .expect("stop pragma trace");
+
+        assert_eq!(
+            INIT_PRAGMA_HITS.with(Cell::get),
+            0,
+            "initialized runtime writes must not re-run initialization pragmas"
+        );
+        assert!(runtime
+            .maybe_checkpoint_wal_passive()
+            .expect("run passive wal checkpoint once threshold reached"));
+        assert!(!runtime
+            .maybe_checkpoint_wal_passive()
+            .expect("checkpoint resets revision watermark"));
+
+        drop(runtime);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn update_clean_shutdown_helpers_flush_clear_on_failure_and_close_on_success() {
+        let directory = temporary_history_directory("update-clean-shutdown-helpers");
+        let mut runtime = HistoryRuntime::open(directory.clone()).expect("open runtime");
+        runtime
+            .apply_mutation(mutation(
+                vec![text_item("upd-1", "2026-07-01T00:00:00.000Z")],
+                CapacityPolicy::default(),
+            ))
+            .expect("seed clip");
+
+        // 模拟安装器启动失败：先 flush，再 clear，连接保持可用且 clean_shutdown 回到 0。
+        assert!(runtime
+            .flush_clean_shutdown_marker()
+            .expect("flush clean shutdown marker"));
+        runtime
+            .clear_clean_shutdown_marker()
+            .expect("clear clean shutdown marker after launch error");
+        let clean_flag: i64 = runtime
+            .with_connection(|connection| {
+                connection
+                    .query_row(
+                        "SELECT clean_shutdown FROM history_meta WHERE singleton = 1",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(|error| error.to_string())
+            })
+            .expect("read clean_shutdown after clear");
+        assert_eq!(clean_flag, 0);
+
+        // 模拟安装器启动成功：flush 后 close_after_clean_shutdown，再打开直接进入快启通道。
+        assert!(runtime
+            .flush_clean_shutdown_marker()
+            .expect("flush clean shutdown marker before launch"));
+        runtime.close_after_clean_shutdown();
+        assert!(runtime.with_connection(|_| Ok(())).is_err());
+
+        let reopened = HistoryRuntime::open(directory.clone()).expect("reopen after update flush");
         assert!(matches!(
             reopened.startup_verification_state(),
             StartupVerificationState::PendingBackground { .. }

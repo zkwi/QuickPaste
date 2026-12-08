@@ -26,10 +26,17 @@ export interface HistoryQuery {
   cursor?: string
 }
 
+export interface HistoryGlobalCounts {
+  all: number
+  pinned: number
+  image: number
+}
+
 export interface HistoryPage {
   items: ClipboardItemSummary[]
   nextCursor?: string
   totalCount: number
+  globalCounts?: HistoryGlobalCounts
 }
 
 const CLIP_KIND_ORDER: readonly ClipKind[] = ['text', 'code', 'link', 'image', 'file']
@@ -67,6 +74,23 @@ export function isValidHistoryCursor(value: unknown): value is string {
       && millis <= MAX_CANONICAL_UTC_MILLIS
   } catch {
     return false
+  }
+}
+
+export function encodeHistoryCursor(copiedAt: string, id: string): string | undefined {
+  if (!isValidClipboardItemId(id) || CURSOR_CONTROL_CHARACTER.test(id)) return undefined
+  const millis = Date.parse(copiedAt)
+  if (!Number.isSafeInteger(millis)
+    || millis < MIN_CANONICAL_UTC_MILLIS
+    || millis > MAX_CANONICAL_UTC_MILLIS) return undefined
+  try {
+    const bytes = new TextEncoder().encode(`${millis}\n${id}`)
+    let binary = ''
+    for (const byte of bytes) binary += String.fromCharCode(byte)
+    const encoded = btoa(binary)
+    return isValidHistoryCursor(encoded) ? encoded : undefined
+  } catch {
+    return undefined
   }
 }
 

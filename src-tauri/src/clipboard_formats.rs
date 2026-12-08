@@ -119,6 +119,29 @@ pub(crate) enum ClipboardFormatProbe<T> {
     Failed,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RequiredFormatFailure {
+    Text,
+    Files,
+}
+
+impl RequiredFormatFailure {
+    pub(crate) const fn format_name(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Files => "files",
+        }
+    }
+}
+
+fn classify_windows_global_size(size: usize, last_error: u32) -> ClipboardFormatProbe<usize> {
+    if size == 0 && last_error != 0 {
+        ClipboardFormatProbe::Failed
+    } else {
+        ClipboardFormatProbe::Present(size)
+    }
+}
+
 fn clipboard_history_is_excluded(
     exclude_monitor_processing: bool,
     can_include_history: Result<Option<u32>, ()>,
@@ -242,10 +265,11 @@ fn push_omitted(package: &mut FormatPackage, format: ClipboardFormatKind) {
 
 pub(crate) fn capture_package_from(
     reader: &impl ClipboardFormatReader,
-) -> Result<FormatPackage, ()> {
+) -> Result<FormatPackage, RequiredFormatFailure> {
     let mut package = FormatPackage::default();
     let plain_retryable = match reader.probe_plain_text() {
-        ClipboardFormatProbe::Absent => false,
+        // 0 字节句柄视为空文本而非延迟渲染失败，避免反复重试丢包并允许回退图片捕获。
+        ClipboardFormatProbe::Absent | ClipboardFormatProbe::Present(0) => false,
         ClipboardFormatProbe::Failed => {
             push_omitted(&mut package, ClipboardFormatKind::Text);
             true
@@ -269,6 +293,37 @@ pub(crate) fn capture_package_from(
             }
         },
     };
+
+    if plain_retryable {
+        // 纯文本读取待重试时优先检查文件格式；无文件格式时直接短路，跳过无效 HTML/RTF/图片/对象探测。
+        match reader.probe_files() {
+            ClipboardFormatProbe::Absent | ClipboardFormatProbe::Present(0) => {
+                return Err(RequiredFormatFailure::Text);
+            }
+            ClipboardFormatProbe::Failed => return Err(RequiredFormatFailure::Files),
+            ClipboardFormatProbe::Present(count) if count > MAX_FILES => {
+                return Err(RequiredFormatFailure::Text);
+            }
+            ClipboardFormatProbe::Present(count) => match reader.read_files() {
+                Ok(Some(paths)) if paths.len() == count && paths.len() <= MAX_FILES => {
+                    let paths = paths.into_iter().map(PathBuf::from).collect::<Vec<_>>();
+                    package.files = paths.iter().map(CapturedFile::missing).collect();
+                }
+                Ok(_) | Err(()) => return Err(RequiredFormatFailure::Files),
+            },
+        }
+        match reader.probe_image() {
+            ClipboardFormatProbe::Absent
+            | ClipboardFormatProbe::Present(0..=MAX_CLIPBOARD_IMAGE_SOURCE_BYTES) => {}
+            ClipboardFormatProbe::Failed | ClipboardFormatProbe::Present(_) => {
+                push_omitted(&mut package, ClipboardFormatKind::Image)
+            }
+        }
+        if !matches!(reader.probe_objects(), ClipboardFormatProbe::Absent) {
+            push_omitted(&mut package, ClipboardFormatKind::Object);
+        }
+        return Ok(package);
+    }
 
     match reader.probe_html() {
         ClipboardFormatProbe::Absent => {}
@@ -306,7 +361,7 @@ pub(crate) fn capture_package_from(
 
     match reader.probe_files() {
         ClipboardFormatProbe::Absent | ClipboardFormatProbe::Present(0) => {}
-        ClipboardFormatProbe::Failed => return Err(()),
+        ClipboardFormatProbe::Failed => return Err(RequiredFormatFailure::Files),
         ClipboardFormatProbe::Present(count) if count > MAX_FILES => {
             push_omitted(&mut package, ClipboardFormatKind::Files)
         }
@@ -315,7 +370,7 @@ pub(crate) fn capture_package_from(
                 let paths = paths.into_iter().map(PathBuf::from).collect::<Vec<_>>();
                 package.files = paths.iter().map(CapturedFile::missing).collect();
             }
-            Ok(_) | Err(()) => return Err(()),
+            Ok(_) | Err(()) => return Err(RequiredFormatFailure::Files),
         },
     }
 
@@ -323,8 +378,6 @@ pub(crate) fn capture_package_from(
         package.plain_text = None;
         package.html = None;
         package.rtf = None;
-    } else if plain_retryable {
-        return Err(());
     } else if package.plain_text.is_none() {
         if package.html.take().is_some() {
             push_omitted(&mut package, ClipboardFormatKind::Html);
@@ -484,7 +537,7 @@ fn read_package_with_guard<G>(
     observe_after: impl FnOnce() -> Option<u64>,
     metadata: impl Fn(&Path) -> Option<FileMetadataSnapshot>,
 ) -> PackageReadOutcome {
-    let result = capture_package_from(reader).map_err(|()| "系统剪贴板必需格式读取失败".to_owned());
+    let result = capture_package_from(reader);
     drop(guard);
     let after = observe_after();
     let mut outcome = classify_package_read(before, after, result);
@@ -597,7 +650,7 @@ pub(crate) fn package_signature(package: &FormatPackage) -> u64 {
 pub(crate) fn classify_package_read(
     before: Option<u64>,
     after: Option<u64>,
-    result: Result<FormatPackage, String>,
+    result: Result<FormatPackage, RequiredFormatFailure>,
 ) -> PackageReadOutcome {
     if before != after {
         crate::diagnostics::clipboard_failure("sequence-changed");
@@ -612,8 +665,8 @@ pub(crate) fn classify_package_read(
             package,
             sequence: after,
         },
-        Err(_) => {
-            crate::diagnostics::clipboard_failure("required-format-read");
+        Err(failure) => {
+            crate::diagnostics::clipboard_required_format_failure(failure.format_name());
             PackageReadOutcome::Retryable
         }
     }
@@ -862,16 +915,37 @@ fn registered_object_format_count(excluded: &[u32]) -> usize {
 }
 
 #[cfg(target_os = "windows")]
+fn probe_windows_clipboard_format_size(format: u32) -> ClipboardFormatProbe<usize> {
+    use windows::Win32::{
+        Foundation::{GetLastError, SetLastError, HGLOBAL, WIN32_ERROR},
+        System::Memory::GlobalSize,
+    };
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetClipboardData(format: u32) -> *mut core::ffi::c_void;
+    }
+
+    if !clipboard_win::raw::is_format_avail(format) {
+        return ClipboardFormatProbe::Absent;
+    }
+    unsafe {
+        SetLastError(WIN32_ERROR(0));
+        let handle = GetClipboardData(format);
+        if handle.is_null() {
+            return ClipboardFormatProbe::Failed;
+        }
+        SetLastError(WIN32_ERROR(0));
+        let size = GlobalSize(HGLOBAL(handle));
+        classify_windows_global_size(size, GetLastError().0)
+    }
+}
+
+#[cfg(target_os = "windows")]
 impl ClipboardFormatReader for WindowsClipboardReader {
     fn probe_plain_text(&self) -> ClipboardFormatProbe<usize> {
         use clipboard_win::formats;
 
-        if !clipboard_win::raw::is_format_avail(formats::CF_UNICODETEXT) {
-            return ClipboardFormatProbe::Absent;
-        }
-        clipboard_win::raw::size(formats::CF_UNICODETEXT)
-            .map(|size| ClipboardFormatProbe::Present(size.get()))
-            .unwrap_or(ClipboardFormatProbe::Failed)
+        probe_windows_clipboard_format_size(formats::CF_UNICODETEXT)
     }
 
     fn read_plain_text(&self) -> Result<Option<String>, ()> {
@@ -1321,9 +1395,13 @@ mod tests {
         object_probe: ClipboardFormatProbe<usize>,
         files: Result<Option<Vec<String>>, ()>,
         plain_reads: Cell<usize>,
+        html_probes: Cell<usize>,
         html_reads: Cell<usize>,
+        rtf_probes: Cell<usize>,
         rtf_reads: Cell<usize>,
+        image_probes: Cell<usize>,
         file_reads: Cell<usize>,
+        object_probes: Cell<usize>,
     }
 
     impl Default for FakeReader {
@@ -1340,9 +1418,13 @@ mod tests {
                 object_probe: ClipboardFormatProbe::Absent,
                 files: Ok(None),
                 plain_reads: Cell::new(0),
+                html_probes: Cell::new(0),
                 html_reads: Cell::new(0),
+                rtf_probes: Cell::new(0),
                 rtf_reads: Cell::new(0),
+                image_probes: Cell::new(0),
                 file_reads: Cell::new(0),
+                object_probes: Cell::new(0),
             }
         }
     }
@@ -1367,6 +1449,7 @@ mod tests {
         }
 
         fn probe_html(&self) -> ClipboardFormatProbe<usize> {
+            self.html_probes.set(self.html_probes.get() + 1);
             self.html_probe
         }
 
@@ -1376,6 +1459,7 @@ mod tests {
         }
 
         fn probe_rtf(&self) -> ClipboardFormatProbe<usize> {
+            self.rtf_probes.set(self.rtf_probes.get() + 1);
             self.rtf_probe
         }
 
@@ -1385,6 +1469,7 @@ mod tests {
         }
 
         fn probe_image(&self) -> ClipboardFormatProbe<usize> {
+            self.image_probes.set(self.image_probes.get() + 1);
             self.image_probe
         }
 
@@ -1398,6 +1483,7 @@ mod tests {
         }
 
         fn probe_objects(&self) -> ClipboardFormatProbe<usize> {
+            self.object_probes.set(self.object_probes.get() + 1);
             self.object_probe
         }
     }
@@ -1819,16 +1905,24 @@ mod tests {
             ..FakeReader::default()
         };
 
-        for reader in [plain_failure, file_count_failure, file_read_failure] {
-            assert!(capture_package_from(&reader).is_err());
+        for (reader, expected_failure, expected_format) in [
+            (plain_failure, RequiredFormatFailure::Text, "text"),
+            (file_count_failure, RequiredFormatFailure::Files, "files"),
+            (file_read_failure, RequiredFormatFailure::Files, "files"),
+        ] {
+            assert_eq!(capture_package_from(&reader), Err(expected_failure));
             assert!(matches!(
-                classify_package_read(
-                    Some(41),
-                    Some(41),
-                    capture_package_from(&reader).map_err(|()| "retry".into())
-                ),
+                classify_package_read(Some(41), Some(41), capture_package_from(&reader)),
                 PackageReadOutcome::Retryable
             ));
+            assert_eq!(
+                crate::diagnostics::last_clipboard_failure(),
+                "required-format-read"
+            );
+            assert_eq!(
+                crate::diagnostics::last_clipboard_failure_format(),
+                Some(expected_format)
+            );
         }
     }
 
@@ -2164,5 +2258,66 @@ mod tests {
         );
         assert!(build_dibv5_from_rgba(2, 2, &rgba[..4]).is_none());
         assert!(build_dibv5_from_rgba(MAX_CLIPBOARD_IMAGE_DIMENSION + 1, 1, &[]).is_none());
+    }
+
+    #[test]
+    fn zero_byte_text_handle_is_distinguished_from_delayed_render_failure() {
+        // GlobalSize == 0 且 GetLastError == 0：有效 0 字节句柄；GetLastError != 0：延迟渲染/句柄错误。
+        assert_eq!(
+            classify_windows_global_size(0, 0),
+            ClipboardFormatProbe::Present(0)
+        );
+        assert_eq!(
+            classify_windows_global_size(0, 6),
+            ClipboardFormatProbe::Failed
+        );
+        assert_eq!(
+            classify_windows_global_size(64, 0),
+            ClipboardFormatProbe::Present(64)
+        );
+
+        let zero_byte_text = FakeReader {
+            plain_probe: Some(ClipboardFormatProbe::Present(0)),
+            plain: Err(()),
+            file_probe: ClipboardFormatProbe::Absent,
+            ..FakeReader::default()
+        };
+        let package = capture_package_from(&zero_byte_text)
+            .expect("zero-byte text handle must not fail as retryable");
+        assert!(package.plain_text.is_none());
+        assert_eq!(zero_byte_text.plain_reads.get(), 0);
+        assert!(matches!(
+            classify_package_read(Some(91), Some(91), Ok(package)),
+            PackageReadOutcome::Ignored {
+                sequence: Some(91),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn plain_retryable_without_files_short_circuits_rich_format_probes() {
+        let reader = FakeReader {
+            plain_probe: Some(ClipboardFormatProbe::Failed),
+            html_probe: ClipboardFormatProbe::Present(32),
+            html: Ok(Some("<b>unused</b>".into())),
+            rtf_probe: ClipboardFormatProbe::Present(32),
+            rtf: Ok(Some(br"{\rtf1 unused}".to_vec())),
+            image_probe: ClipboardFormatProbe::Present(1024),
+            object_probe: ClipboardFormatProbe::Present(1),
+            file_probe: ClipboardFormatProbe::Absent,
+            ..FakeReader::default()
+        };
+
+        assert_eq!(
+            capture_package_from(&reader),
+            Err(RequiredFormatFailure::Text)
+        );
+        assert_eq!(reader.html_probes.get(), 0);
+        assert_eq!(reader.html_reads.get(), 0);
+        assert_eq!(reader.rtf_probes.get(), 0);
+        assert_eq!(reader.rtf_reads.get(), 0);
+        assert_eq!(reader.image_probes.get(), 0);
+        assert_eq!(reader.object_probes.get(), 0);
     }
 }

@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, onUpdated, ref } from 'vue'
+import { onBeforeUnmount, ref, watch } from 'vue'
 import { ChevronLeft, Clock3, Copy, Image as ImageIcon, LoaderCircle, Maximize2, Minimize2, Minus, Moon, Pencil, Pin, Plus, Search, Settings2, ShieldCheck, Sun, Trash2, X } from 'lucide-vue-next'
-import { formatRelativeTime, type ClipboardItem, type ClipKind } from '../domain/clipboard'
+import { formatExactTimestamp, formatRelativeTime, type ClipboardItem, type ClipKind } from '../domain/clipboard'
 import type { WindowAction } from '../platform/window'
 import ClipImageThumbnail from './ClipImageThumbnail.vue'
 import ManagerBulkToolbar from './ManagerBulkToolbar.vue'
@@ -62,15 +62,10 @@ const bulkToolbar = ref<InstanceType<typeof ManagerBulkToolbar> | null>(null)
 const AUTO_LOAD_THRESHOLD_PX = 120
 let nextCheckboxContiguous = false
 
-function publishElements() {
-  emit('managerSearchElement', managerSearchInput.value)
-  emit('libraryContentElement', libraryContent.value)
-  emit('backButtonElement', backButton.value)
-  emit('clearHistoryElement', clearHistoryButton.value)
-}
-
-onMounted(publishElements)
-onUpdated(publishElements)
+watch(managerSearchInput, (element) => emit('managerSearchElement', element), { flush: 'sync' })
+watch(libraryContent, (element) => emit('libraryContentElement', element), { flush: 'sync' })
+watch(backButton, (element) => emit('backButtonElement', element), { flush: 'sync' })
+watch(clearHistoryButton, (element) => emit('clearHistoryElement', element), { flush: 'sync' })
 onBeforeUnmount(() => {
   emit('managerSearchElement', null)
   emit('libraryContentElement', null)
@@ -126,8 +121,8 @@ defineExpose({ closeBulkDeleteConfirmation })
       <div class="sidebar-brand"><span class="brand-mark" aria-hidden="true"><span></span><span></span></span><span>{{ helpers.t('productName') }}</span></div>
       <nav :aria-label="helpers.t('managerCategories')">
         <button data-testid="library-section-all" :class="{ active: state.section === 'all' }" type="button" :title="helpers.t('allHistory')" :aria-current="state.section === 'all' ? 'page' : undefined" @click="emit('selectSection', 'all')"><Clock3 :size="17" />{{ helpers.t('allHistory') }}<span>{{ state.allHistoryCount }}</span></button>
-        <button data-testid="library-section-pinned" :class="{ active: state.section === 'pinned' }" type="button" :title="helpers.t('pinned')" :aria-current="state.section === 'pinned' ? 'page' : undefined" @click="emit('selectSection', 'pinned')"><Pin :size="17" />{{ helpers.t('pinned') }}<span v-if="!state.nativeRuntime">{{ state.pinnedCount }}</span></button>
-        <button data-testid="library-section-images" :class="{ active: state.section === 'images' }" type="button" :title="helpers.t('images')" :aria-current="state.section === 'images' ? 'page' : undefined" @click="emit('selectSection', 'images')"><ImageIcon :size="17" />{{ helpers.t('images') }}<span v-if="!state.nativeRuntime">{{ state.imageCount }}</span></button>
+        <button data-testid="library-section-pinned" :class="{ active: state.section === 'pinned' }" type="button" :title="helpers.t('pinned')" :aria-current="state.section === 'pinned' ? 'page' : undefined" @click="emit('selectSection', 'pinned')"><Pin :size="17" />{{ helpers.t('pinned') }}<span>{{ state.pinnedCount }}</span></button>
+        <button data-testid="library-section-images" :class="{ active: state.section === 'images' }" type="button" :title="helpers.t('images')" :aria-current="state.section === 'images' ? 'page' : undefined" @click="emit('selectSection', 'images')"><ImageIcon :size="17" />{{ helpers.t('images') }}<span>{{ state.imageCount }}</span></button>
       </nav>
       <section v-if="state.nativeRuntime" data-testid="manager-collections" class="manager-collections" :aria-label="helpers.t('managerCollections')">
         <header><strong>{{ helpers.t('managerCollections') }}</strong><button data-testid="manager-create-collection" type="button" :disabled="state.managerOperationBusy" @click="emit('createCollection')">{{ helpers.t('managerNewCollection') }}</button></header>
@@ -136,8 +131,8 @@ defineExpose({ closeBulkDeleteConfirmation })
           <button data-testid="manager-collection-unfiled" type="button" :aria-current="state.managerCollectionFilter === 'unfiled' ? 'page' : undefined" @click="emit('selectCollection', 'unfiled')">{{ helpers.t('managerUnfiled') }}</button>
           <div v-for="collection in state.collections" :key="collection.id" class="manager-collection-row">
             <button :data-testid="`manager-collection-${collection.id}`" type="button" :aria-current="state.managerCollectionFilter === `collection:${collection.id}` ? 'page' : undefined" @click="emit('selectCollection', `collection:${collection.id}`)">{{ collection.name }}</button>
-            <button :data-testid="`manager-rename-collection-${collection.id}`" type="button" :disabled="state.managerOperationBusy" :aria-label="helpers.t('managerRenameCollection', { name: collection.name })" @click="emit('renameCollection', collection)">{{ helpers.t('managerEdit') }}</button>
-            <button :data-testid="`manager-delete-collection-${collection.id}`" type="button" :disabled="state.managerOperationBusy" :aria-label="helpers.t('managerDeleteCollectionLabel', { name: collection.name })" @click="emit('deleteCollection', collection, $event)">{{ helpers.t('managerDeleteShort') }}</button>
+            <button :data-testid="`manager-rename-collection-${collection.id}`" type="button" :disabled="state.managerOperationBusy" :aria-label="helpers.t('managerRenameCollection', { name: collection.name })" :title="helpers.t('managerRenameCollection', { name: collection.name })" @click="emit('renameCollection', collection)"><Pencil :size="13" aria-hidden="true" /></button>
+            <button :data-testid="`manager-delete-collection-${collection.id}`" type="button" :disabled="state.managerOperationBusy" :aria-label="helpers.t('managerDeleteCollectionLabel', { name: collection.name })" :title="helpers.t('managerDeleteCollectionLabel', { name: collection.name })" @click="emit('deleteCollection', collection, $event)"><Trash2 :size="13" aria-hidden="true" /></button>
           </div>
         </nav>
         <form v-if="state.collectionEditor" data-testid="manager-collection-editor" @submit.prevent="emit('saveCollection')">
@@ -182,7 +177,10 @@ defineExpose({ closeBulkDeleteConfirmation })
             v-memo="[row, index, state.managerSelectedId === row.clip.id, helpers.managerClipSelected(row.clip), state.managerSelectionBusy, state.relativeTimeNow, state.locale]"
             :data-manager-clip-id="row.clip.id"
             class="manager-row"
-            :class="{ 'has-snippet-edit': row.clip.permanent && (row.clip.kind === 'text' || row.clip.kind === 'code') }"
+            :class="{
+              'has-snippet-edit': row.clip.permanent && (row.clip.kind === 'text' || row.clip.kind === 'code'),
+              'is-checked': helpers.managerClipSelected(row.clip),
+            }"
             role="listitem"
             :tabindex="state.managerSelectedId === row.clip.id ? 0 : -1"
             :aria-current="state.managerSelectedId === row.clip.id ? 'true' : undefined"
@@ -195,7 +193,7 @@ defineExpose({ closeBulkDeleteConfirmation })
             <input class="manager-select" :data-testid="`manager-select-${row.clip.id}`" type="checkbox" :tabindex="state.managerSelectedId === row.clip.id ? 0 : -1" :checked="helpers.managerClipSelected(row.clip)" :disabled="state.managerSelectionBusy" :aria-label="helpers.t('managerSelectClip', { title: row.clip.title })" @focus="emit('focusManagerClip', row.clip.id)" @click="handleCheckboxClick" @change="handleCheckboxChange($event, row.clip)" />
             <span class="kind-icon" :style="{ '--source-color': row.clip.color }"><ClipImageThumbnail v-if="row.clip.kind === 'image'" :clip-id="row.clip.id" :image-url="row.clip.imageUrl" :image-hash="row.clip.imageHash" /><component v-else :is="helpers.kindIcon(row.clip.kind)" :size="17" /></span>
             <div class="manager-copy"><span class="manager-summary-text"><template v-for="(segment, segmentIndex) in row.contentSegments" :key="`manager-summary-${segmentIndex}`"><mark v-if="segment.matched" class="search-highlight">{{ segment.text }}</mark><template v-else>{{ segment.text }}</template></template></span><span v-if="row.badgeKind === 'ocr'" class="ocr-match">{{ row.badgeText }}</span><span v-else-if="row.badgeKind === 'phonetic'" class="phonetic-match">{{ row.badgeText }}</span><span v-else-if="row.badgeKind === 'ocrStatus'" :data-testid="`manager-ocr-status-${row.clip.id}`" class="ocr-status compact">{{ row.badgeText }}</span><span v-if="row.missingFilesLabel" :data-testid="`manager-file-availability-${row.clip.id}`" class="file-availability">{{ row.missingFilesLabel }}</span></div>
-            <div class="manager-meta"><span class="manager-source"><SourceAppIcon class="manager-app-icon" :source="row.clip.sourceApp" :icon="row.clip.sourceAppIcon" :fallback-color="row.clip.color" /><span><template v-for="(segment, segmentIndex) in row.sourceSegments" :key="`manager-source-${segmentIndex}`"><mark v-if="segment.matched" class="search-highlight">{{ segment.text }}</mark><template v-else>{{ segment.text }}</template></template></span></span><span class="manager-time">{{ formatRelativeTime(row.clip.copiedAt, state.relativeTimeNow, state.locale) }}</span></div>
+            <div class="manager-meta"><span class="manager-source"><SourceAppIcon class="manager-app-icon" :source="row.clip.sourceApp" :icon="row.clip.sourceAppIcon" :fallback-color="row.clip.color" /><span><template v-for="(segment, segmentIndex) in row.sourceSegments" :key="`manager-source-${segmentIndex}`"><mark v-if="segment.matched" class="search-highlight">{{ segment.text }}</mark><template v-else>{{ segment.text }}</template></template></span></span><span class="manager-time" :title="formatExactTimestamp(row.clip.copiedAt, state.locale) || undefined">{{ formatRelativeTime(row.clip.copiedAt, state.relativeTimeNow, state.locale) }}</span></div>
             <div class="manager-actions">
               <button v-if="row.clip.permanent && (row.clip.kind === 'text' || row.clip.kind === 'code')" :data-testid="`manager-edit-snippet-${row.clip.id}`" class="manager-edit-action" type="button" :tabindex="state.managerSelectedId === row.clip.id ? 0 : -1" :aria-label="helpers.t('managerEditSnippet', { title: row.clip.title })" :title="helpers.t('managerEdit')" @focus="emit('focusManagerClip', row.clip.id)" @click="emit('editSnippet', row.clip)"><Pencil :size="15" /></button>
               <button :data-testid="`manager-copy-${row.clip.id}`" type="button" :tabindex="state.managerSelectedId === row.clip.id ? 0 : -1" :aria-label="`${helpers.t('copyContent')}: ${row.clip.title}`" :title="helpers.t('copyContent')" @focus="emit('focusManagerClip', row.clip.id)" @click="emit('copyClip', row.clip)"><Copy :size="15" /></button>

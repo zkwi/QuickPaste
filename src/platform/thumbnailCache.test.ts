@@ -135,4 +135,119 @@ describe('clip thumbnail LRU cache', () => {
     expect(third.get('img').attributes('src')).toBe(replacement)
     third.unmount()
   })
+
+  it('defers lazy thumbnail IPC with IntersectionObserver (rootMargin 160px) and falls back when unavailable', async () => {
+    const observedInstances: Array<{
+      options?: IntersectionObserverInit
+      targets: Element[]
+      disconnected: boolean
+      trigger: (isIntersecting: boolean) => void
+    }> = []
+
+    class FakeIntersectionObserver {
+      private callback: IntersectionObserverCallback
+      private record: (typeof observedInstances)[number]
+
+      constructor(callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+        this.callback = callback
+        this.record = {
+          options,
+          targets: [],
+          disconnected: false,
+          trigger: (isIntersecting: boolean) => {
+            this.callback(
+              this.record.targets.map((target) => ({ isIntersecting, target } as IntersectionObserverEntry)),
+              this as unknown as IntersectionObserver,
+            )
+          },
+        }
+        observedInstances.push(this.record)
+      }
+
+      observe(target: Element) {
+        this.record.targets.push(target)
+      }
+
+      unobserve(target: Element) {
+        this.record.targets = this.record.targets.filter((candidate) => candidate !== target)
+      }
+
+      disconnect() {
+        this.record.disconnected = true
+      }
+
+      takeRecords(): IntersectionObserverEntry[] {
+        return []
+      }
+    }
+
+    vi.stubGlobal('IntersectionObserver', FakeIntersectionObserver)
+    try {
+      const thumb = 'data:image/png;base64,observed-thumb'
+      loadNativeClipThumbnailMock.mockResolvedValue(thumb)
+
+      const lazyWrapper = mount(ClipImageThumbnail, {
+        props: { clipId: 'lazy-img', imageHash: 'b'.repeat(64) },
+      })
+      await flushPromises()
+
+      expect(loadNativeClipThumbnailMock).not.toHaveBeenCalled()
+      expect(observedInstances).toHaveLength(1)
+      expect(observedInstances[0].options).toEqual({ rootMargin: '160px' })
+      expect(observedInstances[0].targets).toHaveLength(1)
+
+      // Offscreen notification keeps IPC deferred.
+      observedInstances[0].trigger(false)
+      await flushPromises()
+      expect(loadNativeClipThumbnailMock).not.toHaveBeenCalled()
+
+      // Entering the 160px margin triggers IPC once and disconnects the observer.
+      observedInstances[0].trigger(true)
+      await flushPromises()
+      expect(loadNativeClipThumbnailMock).toHaveBeenCalledTimes(1)
+      expect(loadNativeClipThumbnailMock).toHaveBeenCalledWith('lazy-img')
+      expect(lazyWrapper.get('img').attributes('src')).toBe(thumb)
+      expect(observedInstances[0].disconnected).toBe(true)
+      lazyWrapper.unmount()
+
+      // Cached thumbnail resolves synchronously without allocating a new observer.
+      const cachedWrapper = mount(ClipImageThumbnail, {
+        props: { clipId: 'lazy-img', imageHash: 'b'.repeat(64) },
+      })
+      expect(cachedWrapper.get('img').attributes('src')).toBe(thumb)
+      expect(observedInstances).toHaveLength(1)
+      cachedWrapper.unmount()
+
+      // Unmounting an offscreen thumbnail before intersection disconnects cleanly without IPC.
+      const offscreenWrapper = mount(ClipImageThumbnail, {
+        props: { clipId: 'offscreen-img', imageHash: 'c'.repeat(64) },
+      })
+      await flushPromises()
+      expect(observedInstances).toHaveLength(2)
+      offscreenWrapper.unmount()
+      expect(observedInstances[1].disconnected).toBe(true)
+      expect(loadNativeClipThumbnailMock).toHaveBeenCalledTimes(1)
+
+      // Non-lazy mode (e.g. hover preview) loads immediately without waiting for intersection.
+      const eagerWrapper = mount(ClipImageThumbnail, {
+        props: { clipId: 'eager-img', imageHash: 'd'.repeat(64), lazy: false },
+      })
+      await flushPromises()
+      expect(loadNativeClipThumbnailMock).toHaveBeenCalledWith('eager-img')
+      expect(eagerWrapper.get('img').attributes('src')).toBe(thumb)
+      eagerWrapper.unmount()
+
+      // Missing IntersectionObserver falls back to direct loading.
+      vi.stubGlobal('IntersectionObserver', undefined)
+      const fallbackWrapper = mount(ClipImageThumbnail, {
+        props: { clipId: 'fallback-img', imageHash: 'e'.repeat(64) },
+      })
+      await flushPromises()
+      expect(loadNativeClipThumbnailMock).toHaveBeenCalledWith('fallback-img')
+      expect(fallbackWrapper.get('img').attributes('src')).toBe(thumb)
+      fallbackWrapper.unmount()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
 })

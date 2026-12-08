@@ -78,6 +78,7 @@ export interface GlobalKeyboardActions {
   deleteClip: (id: string) => void
   selectWithKeyboard: (delta: number, moveFocus?: boolean) => void
   selectIndexWithKeyboard: (index: number, moveFocus?: boolean) => void
+  cycleQuickFilter: (direction: 1 | -1) => void
   openPreview: (id: string) => void
 }
 
@@ -248,6 +249,15 @@ export function useGlobalKeyboard(
     }
 
     if (state.currentView !== 'quick') return
+    if (!state.previewId
+      && event.ctrlKey
+      && !event.altKey
+      && !event.metaKey
+      && event.key === 'Tab') {
+      event.preventDefault()
+      actions.cycleQuickFilter(event.shiftKey ? -1 : 1)
+      return
+    }
     const eventTarget = event.target instanceof HTMLElement ? event.target : null
     const resultPrimary = eventTarget?.closest<HTMLElement>('.clip-primary') ?? null
     const isSearchTarget = eventTarget === state.searchInput

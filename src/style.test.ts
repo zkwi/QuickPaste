@@ -343,4 +343,21 @@ describe('quick-panel density contract', () => {
     expect(styles).toMatch(/@media \(max-width:\s*760px\)[\s\S]*?\.manager-toolbar\s*\{[\s\S]*?grid-template-columns:\s*minmax\(0,\s*1fr\)[\s\S]*?grid-template-areas:\s*"search"\s*"actions"\s*"filters"/)
     expect(styles).toMatch(/@media \(max-width:\s*760px\)[\s\S]*?\.manager-toolbar-actions\s*\{[\s\S]*?flex-wrap:\s*wrap[\s\S]*?justify-content:\s*flex-start/)
   })
+
+  it('keeps dark surface hierarchy, tabular chip counts, non-wrapping filter result count, checked manager row highlight, and unified secondary buttons', () => {
+    const darkRoot = cssRule(':root[data-theme="dark"]')
+    expect(darkRoot).toMatch(/--surface-raised:/)
+    expect(darkRoot).toMatch(/--surface-soft:/)
+    const raised = darkRoot.match(/--surface-raised:\s*([^;]+);/)?.[1]?.trim()
+    const soft = darkRoot.match(/--surface-soft:\s*([^;]+);/)?.[1]?.trim()
+    expect(raised).not.toBe(soft)
+
+    expect(cssRule('.chip-count')).toMatch(/font-variant-numeric:\s*tabular-nums/)
+    expect(cssRule('.filter-chip.active .chip-count')).toMatch(/color:\s*var\(--brand-strong\)/)
+    expect(cssRule('.filter-result-count')).toMatch(/margin-left:\s*auto/)
+    expect(cssRule('.filter-result-count')).toMatch(/white-space:\s*nowrap/)
+    expect(cssRule('.manager-row.is-checked')).toMatch(/background:/)
+    expect(cssRule('.secondary-button:hover:not(:disabled)')).toMatch(/background:\s*var\(--surface-hover\)/)
+    expect(styles).not.toContain('filter: brightness(0.97)')
+  })
 })
