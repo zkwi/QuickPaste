@@ -3,7 +3,7 @@ import { computed, defineAsyncComponent, ref } from 'vue'
 import { AlignLeft, ArrowLeft, Code2, Copy, Download, ExternalLink, FolderOpen, Image as ImageIcon, LayoutList, Link2, QrCode } from 'lucide-vue-next'
 import { defaultPasteMode, getClipActions, isClipCopyDisabled, type PasteMode } from '../domain/clipActions'
 import type { CodePreviewLanguage } from '../domain/codeLanguage'
-import { formatRelativeTime, type ClipKind, type LoadedClipboardItem } from '../domain/clipboard'
+import { countTextStats, formatExactTimestamp, formatRelativeTime, type ClipKind, type LoadedClipboardItem } from '../domain/clipboard'
 import { isSafeExternalUrl } from '../domain/externalLink'
 import type { Locale, MessageKey } from '../i18n'
 
@@ -63,9 +63,54 @@ const secondaryAction = computed(() => {
   return null
 })
 
+const CODE_LANGUAGE_LABELS: Readonly<Record<CodePreviewLanguage, string>> = {
+  typescript: 'TypeScript',
+  javascript: 'JavaScript',
+  json: 'JSON',
+  powershell: 'PowerShell',
+  python: 'Python',
+  rust: 'Rust',
+  sql: 'SQL',
+  css: 'CSS',
+  xml: 'XML',
+  bash: 'Shell',
+}
+
+const previewTypeLabel = computed(() => {
+  const base = kindLabel(props.clip.kind)
+  if (props.clip.kind === 'code' && props.codeLanguage) {
+    return `${base} · ${CODE_LANGUAGE_LABELS[props.codeLanguage]}`
+  }
+  return base
+})
+
+const previewStatsLabel = computed(() => {
+  if (props.clip.kind === 'file') {
+    const count = props.clip.files?.length ?? 0
+    return count > 0 ? props.t(count === 1 ? 'previewFile' : 'previewFiles', { count }) : ''
+  }
+  if (props.clip.kind === 'image') return ''
+  const { chars: charCount, lines: lineCount } = countTextStats(props.clip.content)
+  if (charCount === 0) return ''
+  const chars = props.t(charCount === 1 ? 'previewChar' : 'previewChars', { count: charCount })
+  return lineCount > 1
+    ? `${chars} · ${props.t(lineCount === 1 ? 'previewLine' : 'previewLines', { count: lineCount })}`
+    : chars
+})
+
+const exactTimestamp = computed(() => formatExactTimestamp(props.clip.copiedAt, props.locale) || undefined)
 function handleCopyButtonSpace(event: KeyboardEvent) {
   if (event.isComposing) event.preventDefault()
   event.stopPropagation()
+}
+
+function handlePreservePasteKeydown(event: KeyboardEvent) {
+  if (props.pasteInFlight) return
+  if (event.isComposing || event.keyCode === 229) return
+  if (event.key !== 'Enter' || !event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) return
+  event.preventDefault()
+  event.stopPropagation()
+  if (!event.repeat) emit('paste', 'plain')
 }
 
 const pasteButton = ref<HTMLButtonElement | null>(null)
@@ -95,13 +140,13 @@ defineExpose({ focusPrimary, primaryButton: () => pasteButton.value })
   <section data-testid="preview-panel" :data-preview-clip-id="clip.id" class="preview-panel" :aria-label="t('clipboardPreview')">
     <div class="preview-header">
       <button data-testid="close-preview" class="back-button" type="button" @click="emit('close')"><ArrowLeft :size="17" /> {{ t('backToHistory') }}</button>
-      <span v-if="clip.kind === 'image'" class="preview-image-title">{{ clip.title }}</span>
-      <span v-else class="preview-type">{{ kindLabel(clip.kind) }}</span>
+      <span v-if="clip.kind === 'image'" class="preview-image-title" :title="exactTimestamp ? `${clip.sourceApp} · ${exactTimestamp}` : clip.sourceApp">{{ clip.title }}<template v-if="clip.dimensions"> · {{ clip.dimensions }}</template></span>
+      <span v-else data-testid="preview-type" class="preview-type">{{ previewTypeLabel }}</span>
     </div>
     <div class="preview-body" :class="{ 'image-preview-body': clip.kind === 'image' }">
       <div v-if="clip.kind !== 'image'" class="preview-heading">
         <span class="kind-icon large" :style="{ '--source-color': clip.color }"><component :is="kindIcon(clip.kind)" :size="20" /></span>
-        <div><h1>{{ clip.title }}</h1><p>{{ clip.sourceApp }} · {{ formatRelativeTime(clip.copiedAt, relativeTimeNow, locale) }}</p></div>
+        <div><h1>{{ clip.title }}</h1><p>{{ clip.sourceApp }} · <span :title="exactTimestamp">{{ formatRelativeTime(clip.copiedAt, relativeTimeNow, locale) }}</span><template v-if="previewStatsLabel"> · <span data-testid="preview-stats">{{ previewStatsLabel }}</span></template></p></div>
       </div>
       <div v-if="clip.kind !== 'image' && clip.formats?.length" class="format-badges" :aria-label="clip.formats.join(', ')">
         <span v-for="format in clip.formats" :key="format" class="format-badge">{{ format.toUpperCase() }}</span>
@@ -145,7 +190,7 @@ defineExpose({ focusPrimary, primaryButton: () => pasteButton.value })
     </div>
     <div class="preview-actions">
       <template v-if="defaultPasteMode(clip) === 'preserve'">
-        <button ref="pasteButton" data-testid="preview-paste-preserve" class="primary-button" type="button" :disabled="pasteInFlight" @click="emit('paste', 'preserve')">{{ t('pastePreserve') }}</button>
+        <button ref="pasteButton" data-testid="preview-paste-preserve" class="primary-button" type="button" :disabled="pasteInFlight" @click="emit('paste', 'preserve')" @keydown="handlePreservePasteKeydown">{{ t('pastePreserve') }}</button>
         <button data-testid="preview-paste-plain" class="secondary-button" type="button" :disabled="pasteInFlight" @click="emit('paste', 'plain')">{{ t('pastePlain') }}</button>
       </template>
       <button v-else ref="pasteButton" data-testid="preview-paste" class="primary-button" type="button" :disabled="pasteInFlight || getClipActions(clip, 'preview')[0]?.disabled" @click="emit('paste')">{{ t('paste') }}</button>

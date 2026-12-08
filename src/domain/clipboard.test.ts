@@ -1,5 +1,6 @@
 import {
   applyClipFilter,
+  countTextStats,
   createClipboardItem,
   clearUnpinnedHistory,
   formatExactTimestamp,
@@ -747,5 +748,16 @@ describe('clipboard model', () => {
     expect(en).toMatch(/:\d{2}:\d{2}/)
     expect(formatExactTimestamp('not-a-timestamp', 'zh-CN')).toBe('')
     expect(formatExactTimestamp('not-a-timestamp', 'en-US')).toBe('')
+  })
+
+  it('counts Unicode code points and line breaks accurately without allocating split arrays', () => {
+    expect(countTextStats('')).toEqual({ chars: 0, lines: 0 })
+    expect(countTextStats('a')).toEqual({ chars: 1, lines: 1 })
+    expect(countTextStats('中文😀\r\n第二行\r第三行\n')).toEqual({
+      chars: Array.from('中文😀\r\n第二行\r第三行\n').length,
+      lines: '中文😀\r\n第二行\r第三行\n'.split(/\r\n|\r|\n/).length,
+    })
+    // Unpaired surrogates still count safely as 1 unit without skipping following characters.
+    expect(countTextStats('\ud83da\udc00')).toEqual({ chars: 3, lines: 1 })
   })
 })

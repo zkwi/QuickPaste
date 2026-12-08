@@ -2844,11 +2844,17 @@ function pastePreviewClip(mode?: PasteMode) {
   if (clip) void pasteClip(clip, mode)
 }
 
-async function pasteAfterSettlingSearch(pickClip: () => ClipboardItem | null) {
+function resolveKeyboardPasteMode(clip: ClipboardItem, plainOnly = false): PasteMode {
+  const preferred = defaultPasteMode(clip)
+  if (plainOnly && preferred === 'preserve') return 'plain'
+  return preferred
+}
+
+async function pasteAfterSettlingSearch(pickClip: () => ClipboardItem | null, plainOnly = false) {
   if (pasteInFlight.value) return
   if (!nativeRuntime || !hasPendingNativeHistorySearch()) {
     const clip = pickClip()
-    if (clip) await pasteClip(clip)
+    if (clip) await pasteClip(clip, resolveKeyboardPasteMode(clip, plainOnly))
     return
   }
 
@@ -2878,7 +2884,7 @@ async function pasteAfterSettlingSearch(pickClip: () => ClipboardItem | null) {
     showToast(t('noResults'))
     return
   }
-  await pasteClip(clip)
+  await pasteClip(clip, resolveKeyboardPasteMode(clip, plainOnly))
 }
 
 function promoteQuickClip(id: string) {
@@ -3493,13 +3499,16 @@ function handleManagerSearchArrowDown(event: KeyboardEvent) {
   focusManagerIndex(0)
 }
 
+const MANAGER_PAGE_NAVIGATION_STEP = 8
+
 function handleManagerRowKeydown(event: KeyboardEvent, index: number, clipId: string) {
   if (event.target !== event.currentTarget) return
   if (event.isComposing || event.keyCode === 229 || isComposing.value) return
   const clip = libraryItems.value.find((item) => item.id === clipId)
-  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === 'PageDown' || event.key === 'PageUp') {
     event.preventDefault()
-    const delta = event.key === 'ArrowDown' ? 1 : -1
+    const step = event.key === 'PageDown' || event.key === 'PageUp' ? MANAGER_PAGE_NAVIGATION_STEP : 1
+    const delta = event.key === 'ArrowDown' || event.key === 'PageDown' ? step : -step
     focusManagerIndex(index + delta)
     if (delta > 0
       && nativeRuntime
@@ -3514,17 +3523,17 @@ function handleManagerRowKeydown(event: KeyboardEvent, index: number, clipId: st
   } else if (event.key === 'Delete') {
     event.preventDefault()
     deleteClip(clipId, 'manager')
-  } else if (event.key === 'Enter') {
+  } else if (event.key === 'Enter' && !event.ctrlKey && !event.altKey && !event.metaKey) {
     event.preventDefault()
-    const clip = items.value.find((item) => item.id === clipId)
-    if (clip) void pasteClip(clip)
+    const targetClip = items.value.find((item) => item.id === clipId)
+    if (targetClip) void pasteClip(targetClip, resolveKeyboardPasteMode(targetClip, event.shiftKey))
   } else if (event.key === ' ' && clip) {
     event.preventDefault()
     toggleManagerClipSelection(clip, event.shiftKey)
   } else if (event.ctrlKey && !event.altKey && !event.shiftKey && event.key.toLocaleLowerCase() === 'c') {
     event.preventDefault()
-    const clip = items.value.find((item) => item.id === clipId)
-    if (clip) void copyClip(clip)
+    const targetClip = items.value.find((item) => item.id === clipId)
+    if (targetClip) void copyClip(targetClip)
   }
 }
 
@@ -3756,8 +3765,8 @@ const { handleKeydown } = useGlobalKeyboard(() => ({
   },
   selectSourceSuggestion,
   clearQuickSourceFilter,
-  pasteSelectedClip: () => {
-    void pasteAfterSettlingSearch(() => selectedClip.value ?? visibleItems.value[0] ?? null)
+  pasteSelectedClip: (plainOnly = false) => {
+    void pasteAfterSettlingSearch(() => selectedClip.value ?? visibleItems.value[0] ?? null, plainOnly)
   },
   pasteDirectClip: (index) => {
     void pasteAfterSettlingSearch(() => visibleItems.value[index] ?? null)

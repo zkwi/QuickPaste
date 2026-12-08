@@ -81,6 +81,8 @@ describe('ClipContextMenu', () => {
     ])
 
     await wrapper.get('[data-testid="context-paste-plain"]').trigger('click')
+    expect(wrapper.get('[data-testid="context-paste-preserve"] kbd').text()).toBe('Enter')
+    expect(wrapper.get('[data-testid="context-paste-plain"] kbd').text()).toBe('Shift+Enter')
     expect(wrapper.emitted('action')?.[0]?.[0]).toEqual({ id: 'paste-plain', pasteMode: 'plain' })
 
     wrapper.unmount()

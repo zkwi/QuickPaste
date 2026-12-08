@@ -250,4 +250,128 @@ describe('clip thumbnail LRU cache', () => {
       vi.unstubAllGlobals()
     }
   })
+
+  it('shares a single IntersectionObserver across multiple lazy thumbnails and disconnects once idle', async () => {
+    interface SharedObserverRecord {
+      targets: Element[]
+      disconnected: boolean
+      triggerTarget: (target: Element, isIntersecting: boolean) => void
+    }
+    const records: SharedObserverRecord[] = []
+    class SharedFakeIntersectionObserver {
+      readonly root = null
+      readonly rootMargin = '160px'
+      readonly thresholds = [0]
+      private readonly record: SharedObserverRecord
+
+      constructor(callback: IntersectionObserverCallback) {
+        const record: SharedObserverRecord = {
+          targets: [],
+          disconnected: false,
+          triggerTarget: (target, isIntersecting) => {
+            callback(
+              [{
+                target,
+                isIntersecting,
+                intersectionRatio: isIntersecting ? 1 : 0,
+              } as IntersectionObserverEntry],
+              this as unknown as IntersectionObserver,
+            )
+          },
+        }
+        this.record = record
+        records.push(record)
+      }
+
+      observe(target: Element) {
+        this.record.targets.push(target)
+      }
+
+      unobserve(target: Element) {
+        this.record.targets = this.record.targets.filter((candidate) => candidate !== target)
+      }
+
+      disconnect() {
+        this.record.disconnected = true
+      }
+
+      takeRecords(): IntersectionObserverEntry[] {
+        return []
+      }
+    }
+
+    vi.stubGlobal('IntersectionObserver', SharedFakeIntersectionObserver)
+    try {
+      loadNativeClipThumbnailMock.mockImplementation(async (clipId: string) => `data:image/png;base64,${clipId}`)
+      const wrappers = ['shared-1', 'shared-2', 'shared-3'].map((clipId, index) => mount(ClipImageThumbnail, {
+        props: { clipId, imageHash: String(index + 1).repeat(64) },
+      }))
+      await flushPromises()
+
+      expect(records).toHaveLength(1)
+      expect(records[0].targets).toHaveLength(3)
+      expect(records[0].disconnected).toBe(false)
+      expect(loadNativeClipThumbnailMock).not.toHaveBeenCalled()
+
+      // Only the intersecting thumbnail loads; the shared observer stays active for remaining targets.
+      const firstTarget = records[0].targets[0]
+      records[0].triggerTarget(firstTarget, true)
+      await flushPromises()
+      expect(loadNativeClipThumbnailMock).toHaveBeenCalledTimes(1)
+      expect(loadNativeClipThumbnailMock).toHaveBeenCalledWith('shared-1')
+      expect(records[0].targets).toHaveLength(2)
+      expect(records[0].disconnected).toBe(false)
+
+      // Unmounting remaining wrappers drops ref-count to 0 and disconnects the shared observer.
+      for (const item of wrappers) item.unmount()
+      expect(records[0].targets).toHaveLength(0)
+      expect(records[0].disconnected).toBe(true)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('isolates cleanup when IntersectionObserver is replaced so stale unmounts cannot disconnect a newer pool', async () => {
+    interface PoolRecord {
+      unobserved: Element[]
+      disconnected: boolean
+    }
+    const createObserverClass = (record: PoolRecord) => class IsolatedFakeObserver {
+      readonly root = null
+      readonly rootMargin = '160px'
+      readonly thresholds = [0]
+      observe(_target: Element) { void _target }
+      unobserve(target: Element) { record.unobserved.push(target) }
+      disconnect() { record.disconnected = true }
+      takeRecords(): IntersectionObserverEntry[] { return [] }
+    }
+
+    const firstRecord: PoolRecord = { unobserved: [], disconnected: false }
+    const secondRecord: PoolRecord = { unobserved: [], disconnected: false }
+    try {
+      vi.stubGlobal('IntersectionObserver', createObserverClass(firstRecord))
+      const firstWrapper = mount(ClipImageThumbnail, {
+        props: { clipId: 'iso-1', imageHash: 'a'.repeat(64) },
+      })
+      await flushPromises()
+
+      vi.stubGlobal('IntersectionObserver', createObserverClass(secondRecord))
+      const secondWrapper = mount(ClipImageThumbnail, {
+        props: { clipId: 'iso-2', imageHash: 'b'.repeat(64) },
+      })
+      await flushPromises()
+      expect(firstRecord.disconnected).toBe(true)
+      expect(secondRecord.disconnected).toBe(false)
+
+      // Unmounting the wrapper from the replaced pool must not touch or disconnect the active second pool.
+      firstWrapper.unmount()
+      expect(secondRecord.unobserved).toHaveLength(0)
+      expect(secondRecord.disconnected).toBe(false)
+
+      secondWrapper.unmount()
+      expect(secondRecord.disconnected).toBe(true)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
 })

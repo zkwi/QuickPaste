@@ -1,6 +1,8 @@
 import type { CodePreviewLanguage } from '../domain/codeLanguage'
 
 export const MAX_HIGHLIGHT_CODE_UNITS = 200_000
+const MAX_HIGHLIGHT_CACHE_ENTRIES = 32
+const MAX_CACHED_CODE_UNITS = 65_536
 
 interface HighlighterCore {
   registerLanguage: (name: string, definition: LanguageDefinition) => void
@@ -48,7 +50,26 @@ export function createCodeHighlightRuntime(
   const loadCore = dependencies.loadCore ?? loadDefaultCore
   const languageLoaders = dependencies.languageLoaders ?? DEFAULT_LANGUAGE_LOADERS
   const registrations = new Map<CodePreviewLanguage, Promise<HighlighterCore>>()
+  const highlightedCache = new Map<string, string>()
   let corePromise: Promise<HighlighterCore> | undefined
+
+  const readCachedHighlight = (cacheKey: string): string | undefined => {
+    const cached = highlightedCache.get(cacheKey)
+    if (cached === undefined) return undefined
+    highlightedCache.delete(cacheKey)
+    highlightedCache.set(cacheKey, cached)
+    return cached
+  }
+
+  const storeCachedHighlight = (cacheKey: string, html: string) => {
+    if (highlightedCache.has(cacheKey)) {
+      highlightedCache.delete(cacheKey)
+    } else if (highlightedCache.size >= MAX_HIGHLIGHT_CACHE_ENTRIES) {
+      const oldestKey = highlightedCache.keys().next().value
+      if (oldestKey !== undefined) highlightedCache.delete(oldestKey)
+    }
+    highlightedCache.set(cacheKey, html)
+  }
 
   const getCore = (): Promise<HighlighterCore> => {
     if (corePromise) return corePromise
@@ -83,11 +104,18 @@ export function createCodeHighlightRuntime(
         || code.length > MAX_HIGHLIGHT_CODE_UNITS
         || !Object.hasOwn(languageLoaders, language)
         || !isCurrent()) return null
+      const cacheKey = code.length <= MAX_CACHED_CODE_UNITS ? `${language}\0${code}` : null
+      if (cacheKey !== null) {
+        const cached = readCachedHighlight(cacheKey)
+        if (cached !== undefined) return cached
+      }
       try {
         const core = await getRegisteredCore(language)
         if (!isCurrent()) return null
         const result = core.highlight(code, { language, ignoreIllegals: true })
-        return typeof result.value === 'string' ? result.value : null
+        if (typeof result.value !== 'string') return null
+        if (cacheKey !== null) storeCachedHighlight(cacheKey, result.value)
+        return result.value
       } catch {
         return null
       }

@@ -4,8 +4,8 @@ QuickPaste 自身当前为 `UNLICENSED`、保留全部权利；下列许可证�
 
 Windows x64 安装包随附以下完整、锁文件驱动的第三方清单和许可证原文：
 
-- [npm production 依赖](THIRD_PARTY_LICENSES_NPM.md)：28 个包；`package-lock.json` SHA-256 `425F4883941CD5322D6691222C08D5C42691BA66D96B7E693F1D4D23BC959C58`。
-- [Rust Windows normal/build 依赖](THIRD_PARTY_LICENSES_RUST.md)：324 个第三方 crate；`src-tauri/Cargo.lock` SHA-256 `37CB1644F1AC71FB5065F458167FFB1B990435DD8D93D561B44CDE1942E68EED`。
+- [npm production 依赖](THIRD_PARTY_LICENSES_NPM.md)：28 个包；`package-lock.json` SHA-256 `5775C00DEDA0AD2E9A76F45CF4FAF717C98EA67465C12FC42DD3E865DF5663BE`。
+- [Rust Windows normal/build 依赖](THIRD_PARTY_LICENSES_RUST.md)：324 个第三方 crate；`src-tauri/Cargo.lock` SHA-256 `62F9C40B6B3A2C5A4D47D0B01BA23439F54D1615DE65B6CBFB8C870E4A3F0973`。
 - [原生安装与数据库组件](THIRD_PARTY_LICENSES_NATIVE.md)：NSIS 3.13（含 LZMA special exception）和 bundled SQLite 3.54.1 public-domain blessing。
 
 常规质量门禁会把以上组件表与 npm production dependency closure、Windows Cargo normal/build 图、两个锁文件哈希和 Tauri bundle resources 逐项核对；依赖变化而声明未更新时构建检查会失败。

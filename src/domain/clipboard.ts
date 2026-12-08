@@ -758,3 +758,28 @@ export function formatExactTimestamp(
   const pad = (part: number) => String(part).padStart(2, '0')
   return `${timestamp.getFullYear()}-${pad(timestamp.getMonth() + 1)}-${pad(timestamp.getDate())} ${pad(timestamp.getHours())}:${pad(timestamp.getMinutes())}:${pad(timestamp.getSeconds())}`
 }
+
+export interface TextStats {
+  chars: number
+  lines: number
+}
+
+// 单遍零分配统计 Unicode 码点数与行数，避免超大文本预览时 Array.from / split 产生巨额临时对象。
+export function countTextStats(text: string): TextStats {
+  if (!text) return { chars: 0, lines: 0 }
+  let chars = 0
+  let lines = 1
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index)
+    if (code === 13) {
+      lines += 1
+    } else if (code === 10 && (index === 0 || text.charCodeAt(index - 1) !== 13)) {
+      lines += 1
+    } else if (code >= 0xd800 && code <= 0xdbff && index + 1 < text.length) {
+      const next = text.charCodeAt(index + 1)
+      if (next >= 0xdc00 && next <= 0xdfff) index += 1
+    }
+    chars += 1
+  }
+  return { chars, lines }
+}

@@ -63,6 +63,7 @@ const AUTO_LOAD_THRESHOLD_PX = 120
 const HOVER_PREVIEW_KINDS = new Set<ClipboardItem['kind']>(['text', 'code', 'link', 'file', 'image'])
 let hoverPreviewTimer: ReturnType<typeof setTimeout> | undefined
 let pendingHoverClipId: string | null = null
+let hoverPreviewActive = false
 
 function updateDirectShortcutsRevealed(event: KeyboardEvent) {
   if (props.state.inert || props.state.previewActive) {
@@ -107,7 +108,10 @@ function clearHoverPreview() {
   if (hoverPreviewTimer) clearTimeout(hoverPreviewTimer)
   hoverPreviewTimer = undefined
   pendingHoverClipId = null
-  emit('hoverPreviewClip', null)
+  if (hoverPreviewActive || props.state.hoverPreviewClip !== null) {
+    hoverPreviewActive = false
+    emit('hoverPreviewClip', null)
+  }
 }
 
 function scheduleHoverPreview(clip: ClipboardItem, event: MouseEvent) {
@@ -133,6 +137,7 @@ function scheduleHoverPreview(clip: ClipboardItem, event: MouseEvent) {
     hoverPreviewTimer = undefined
     if (pendingHoverClipId === clip.id) {
       hoverPreviewTop.value = placeAtTop
+      hoverPreviewActive = true
       emit('hoverPreviewClip', clip.id)
     }
   }, HOVER_PREVIEW_DELAY_MS)
@@ -254,13 +259,17 @@ function activateClip(event: MouseEvent, clip: ClipboardItem) {
         <button v-if="state.query" class="clear-search" type="button" :aria-label="helpers.t('clearSearch')" @click="emit('clearSearch')"><X :size="15" /></button><span v-else class="search-hint">Ctrl K</span>
         <button ref="searchHelpToggle" data-testid="search-help-toggle" class="search-help-toggle" type="button" aria-controls="quick-search-help" :aria-expanded="searchHelpOpen" :aria-label="helpers.t('searchHelp')" :title="helpers.t('searchHelp')" @click="toggleSearchHelp"><CircleHelp :size="15" /></button>
       </div>
-      <div v-if="searchHelpOpen" id="quick-search-help" ref="searchHelp" data-testid="quick-search-help" class="quick-search-help" role="note">
-        <strong>{{ helpers.t('searchHelpTitle') }}</strong>
-        <dl><div><dt>@</dt><dd>{{ helpers.t('searchHelpSource') }}</dd></div><div><dt>;</dt><dd>{{ helpers.t('searchHelpSnippets') }}</dd></div><div><dt>Space</dt><dd>{{ helpers.t('searchHelpPreview') }}</dd></div><div><dt>Enter</dt><dd>{{ helpers.t('searchHelpPaste') }}</dd></div><div><dt>Ctrl+C</dt><dd>{{ helpers.t('searchHelpCopy') }}</dd></div><div><dt>Del</dt><dd>{{ helpers.t('searchHelpDelete') }}</dd></div><div><dt>Ctrl+Tab</dt><dd>{{ helpers.t('searchHelpSwitchFilter') }}</dd></div><div><dt>Alt + 1…0</dt><dd>{{ helpers.t('searchHelpDirectPaste') }}</dd></div></dl>
-      </div>
-      <div v-if="state.sourceSuggestions.length" id="source-suggestions" data-testid="source-suggestions" class="source-suggestions" role="listbox" :aria-label="helpers.t('sourceSuggestions')">
-        <button v-for="(sourceApp, index) in state.sourceSuggestions" :id="`source-suggestion-${index}`" :key="sourceApp" :data-testid="`source-suggestion-${index}`" type="button" role="option" :aria-selected="state.sourceSuggestionIndex === index" :class="{ selected: state.sourceSuggestionIndex === index }" @mousedown.prevent @click="emit('selectSource', sourceApp)"><SourceAppIcon class="source-suggestion-icon" :source="sourceApp" /> <span>{{ sourceApp }}</span><kbd v-if="state.sourceSuggestionIndex === index">Enter</kbd></button>
-      </div>
+      <Transition name="dropdown">
+        <div v-if="searchHelpOpen" id="quick-search-help" ref="searchHelp" data-testid="quick-search-help" class="quick-search-help" role="note">
+          <strong>{{ helpers.t('searchHelpTitle') }}</strong>
+          <dl><div><dt>@</dt><dd>{{ helpers.t('searchHelpSource') }}</dd></div><div><dt>;</dt><dd>{{ helpers.t('searchHelpSnippets') }}</dd></div><div><dt>Space</dt><dd>{{ helpers.t('searchHelpPreview') }}</dd></div><div><dt>Enter</dt><dd>{{ helpers.t('searchHelpPaste') }}</dd></div><div><dt>Shift+Enter</dt><dd>{{ helpers.t('searchHelpPastePlain') }}</dd></div><div><dt>Ctrl+C</dt><dd>{{ helpers.t('searchHelpCopy') }}</dd></div><div><dt>Del</dt><dd>{{ helpers.t('searchHelpDelete') }}</dd></div><div><dt>Ctrl+Tab</dt><dd>{{ helpers.t('searchHelpSwitchFilter') }}</dd></div><div><dt>Alt + 1…0</dt><dd>{{ helpers.t('searchHelpDirectPaste') }}</dd></div></dl>
+        </div>
+      </Transition>
+      <Transition name="dropdown">
+        <div v-if="state.sourceSuggestions.length" id="source-suggestions" data-testid="source-suggestions" class="source-suggestions" role="listbox" :aria-label="helpers.t('sourceSuggestions')">
+          <button v-for="(sourceApp, index) in state.sourceSuggestions" :id="`source-suggestion-${index}`" :key="sourceApp" :data-testid="`source-suggestion-${index}`" type="button" role="option" :aria-selected="state.sourceSuggestionIndex === index" :class="{ selected: state.sourceSuggestionIndex === index }" @mousedown.prevent @click="emit('selectSource', sourceApp)"><SourceAppIcon class="source-suggestion-icon" :source="sourceApp" /> <span>{{ sourceApp }}</span><kbd v-if="state.sourceSuggestionIndex === index">Enter</kbd></button>
+        </div>
+      </Transition>
     </div>
 
     <nav class="filter-strip" :aria-label="helpers.t('contentTypes')">
@@ -281,7 +290,7 @@ function activateClip(event: MouseEvent, clip: ClipboardItem) {
           <div v-if="state.historyState === 'loading'" data-testid="history-loading" class="empty-state history-state" role="status"><span class="history-loader" aria-hidden="true"><span></span><span></span><span></span></span><h2>{{ helpers.t('historyLoading') }}</h2><p>{{ helpers.t('historyLoadingHint') }}</p></div>
           <div v-else-if="state.historyState === 'error'" data-testid="history-error" class="empty-state history-state error" role="alert"><span class="empty-symbol"><ShieldCheck :size="25" /></span><h2>{{ helpers.t('historyUnavailable') }}</h2><p>{{ helpers.t('historyLoadFailed') }}</p><button data-testid="history-retry" class="secondary-button" type="button" @click="emit('retryHistory')">{{ helpers.t('retryHistory') }}</button></div>
           <template v-else-if="state.visibleRows.length">
-            <div id="clipboard-results" class="clip-list" role="list" :aria-label="helpers.t('clipboardResults')" @scroll.passive="handleListScroll" @keydown="clearHoverPreview" @pointerdown="clearHoverPreview">
+            <div id="clipboard-results" class="clip-list" :class="{ 'is-searching': state.searchLoading }" role="list" :aria-label="helpers.t('clipboardResults')" @scroll.passive="handleListScroll" @keydown="clearHoverPreview" @pointerdown="clearHoverPreview">
               <article
                 v-for="(row, index) in state.visibleRows"
                 :id="helpers.clipResultId(row.clip.id)"

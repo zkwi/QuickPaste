@@ -360,4 +360,14 @@ describe('quick-panel density contract', () => {
     expect(cssRule('.secondary-button:hover:not(:disabled)')).toMatch(/background:\s*var\(--surface-hover\)/)
     expect(styles).not.toContain('filter: brightness(0.97)')
   })
+
+  it('keeps scroll containment, search-loading dimming, directional hover preview transitions, and snippet editor modal motion', () => {
+    expect(cssRule('.clip-list')).toMatch(/overscroll-behavior:\s*contain/)
+    expect(cssRule('.manager-list')).toMatch(/overscroll-behavior:\s*contain/)
+    expect(cssRule('.clip-list.is-searching,\n.manager-list.is-searching')).toMatch(/opacity:\s*0\.74/)
+    expect(cssRule('.clip-hover-preview.is-top.hover-preview-enter-from,\n.clip-hover-preview.is-top.hover-preview-leave-to')).toMatch(/translateY\(-4px\)/)
+    expect(cssRule('.context-menu-enter-from,\n.context-menu-leave-to,\n.dropdown-enter-from,\n.dropdown-leave-to')).toMatch(/opacity:\s*0/)
+    expect(styles).toContain('.modal-enter-from .snippet-editor')
+    expect(styles).toContain('.clip-list::-webkit-scrollbar-thumb:hover')
+  })
 })

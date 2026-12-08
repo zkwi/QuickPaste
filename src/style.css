@@ -733,7 +733,7 @@ button:disabled {
 
 .quick-search-help dl > div {
   display: grid;
-  grid-template-columns: 68px minmax(0, 1fr);
+  grid-template-columns: 78px minmax(0, 1fr);
   gap: 8px;
 }
 
@@ -928,6 +928,11 @@ button:disabled {
   transform: translateY(4px) scale(0.985);
 }
 
+.clip-hover-preview.is-top.hover-preview-enter-from,
+.clip-hover-preview.is-top.hover-preview-leave-to {
+  transform: translateY(-4px) scale(0.985);
+}
+
 .results-panel,
 .preview-panel {
   height: 100%;
@@ -940,8 +945,15 @@ button:disabled {
   padding: var(--quick-list-padding-block) 3px;
   overflow-y: auto;
   flex-direction: column;
+  overscroll-behavior: contain;
   scrollbar-color: var(--border-strong) transparent;
   scrollbar-width: thin;
+  transition: opacity 120ms ease;
+}
+
+.clip-list.is-searching,
+.manager-list.is-searching {
+  opacity: 0.74;
 }
 
 .clip-list,
@@ -994,6 +1006,23 @@ button:disabled {
   border: 2px solid transparent;
   border-radius: 999px;
   background: var(--border-strong);
+  background-clip: padding-box;
+}
+
+.clip-list::-webkit-scrollbar-thumb:hover,
+.manager-list::-webkit-scrollbar-thumb:hover,
+.library-content::-webkit-scrollbar-thumb:hover,
+.settings-content::-webkit-scrollbar-thumb:hover,
+.preview-body::-webkit-scrollbar-thumb:hover,
+.image-preview-content::-webkit-scrollbar-thumb:hover,
+.code-preview::-webkit-scrollbar-thumb:hover,
+.clip-context-menu::-webkit-scrollbar-thumb:hover,
+.manager-collections nav::-webkit-scrollbar-thumb:hover,
+.preview-qr::-webkit-scrollbar-thumb:hover,
+.preview-ocr-text > .recognized-text-content::-webkit-scrollbar-thumb:hover,
+.snippet-editor textarea::-webkit-scrollbar-thumb:hover,
+.sensitive-app-list::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--text-soft) 52%, var(--border-strong));
   background-clip: padding-box;
 }
 
@@ -1464,12 +1493,14 @@ button:disabled {
 }
 
 .preview-type {
-  padding: 3px 7px;
+  padding: 3px 8px;
+  border: 1px solid color-mix(in srgb, var(--border) 82%, transparent);
   border-radius: 6px;
-  color: var(--text-faint);
+  color: var(--text-soft);
   background: var(--surface-soft);
-  font-size: 9px;
+  font-size: 10px;
   font-weight: 650;
+  letter-spacing: 0.01em;
 }
 
 .preview-body {
@@ -1918,7 +1949,7 @@ kbd {
 .clip-context-menu {
   position: fixed;
   z-index: 60;
-  width: 204px;
+  width: 224px;
   padding: 5px;
   overflow: auto;
   border: 1px solid color-mix(in srgb, var(--border-strong) 88%, transparent);
@@ -2531,6 +2562,8 @@ kbd {
   border: 1px solid var(--border);
   border-radius: 13px;
   background: var(--surface-raised);
+  overscroll-behavior: contain;
+  transition: opacity 120ms ease;
 }
 
 .manager-row {
@@ -4095,6 +4128,8 @@ kbd {
 .update-notice-leave-active,
 .context-menu-enter-active,
 .context-menu-leave-active,
+.dropdown-enter-active,
+.dropdown-leave-active,
 .modal-enter-active,
 .modal-leave-active {
   transition: opacity 130ms ease, transform 150ms cubic-bezier(0.2, 0.8, 0.2, 1);
@@ -4135,9 +4170,11 @@ kbd {
 }
 
 .context-menu-enter-from,
-.context-menu-leave-to {
+.context-menu-leave-to,
+.dropdown-enter-from,
+.dropdown-leave-to {
   opacity: 0;
-  transform: translateY(-2px) scale(0.985);
+  transform: translateY(-3px) scale(0.985);
 }
 
 .modal-enter-from,
@@ -4148,7 +4185,9 @@ kbd {
 .modal-enter-from .onboarding-dialog,
 .modal-leave-to .onboarding-dialog,
 .modal-enter-from .settings-modal,
-.modal-leave-to .settings-modal {
+.modal-leave-to .settings-modal,
+.modal-enter-from .snippet-editor,
+.modal-leave-to .snippet-editor {
   transform: translateY(8px) scale(0.98);
 }
 

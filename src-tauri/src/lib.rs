@@ -5910,12 +5910,33 @@ async fn apply_history_mutation(
     policy: history::CapacityPolicy,
     history_state: State<'_, HistoryRuntimeState>,
 ) -> Result<history::HistoryMutationResult, String> {
-    run_history_operation(history_state.inner().clone(), move |runtime| {
-        runtime.apply_mutation(history::HistoryMutation {
+    let state = history_state.inner().clone();
+    let has_heavy_binary_payload = upserts
+        .iter()
+        .any(|item| item.payload_loaded && (item.image_url.is_some() || item.rtf_base64.is_some()));
+    if !has_heavy_binary_payload {
+        return run_history_operation(state, move |runtime| {
+            runtime.apply_mutation(history::HistoryMutation {
+                upserts,
+                delete_ids,
+                policy,
+            })
+        })
+        .await;
+    }
+    run_history_operation(state.clone(), |runtime| runtime.ensure_writable()).await?;
+    // 大图缩略图生成与 RTF Base64 解码在锁外执行，避免阻塞并发查询与剪贴板读取。
+    let prepared = tauri::async_runtime::spawn_blocking(move || {
+        history::prepare_history_mutation(history::HistoryMutation {
             upserts,
             delete_ids,
             policy,
         })
+    })
+    .await
+    .map_err(|_| HISTORY_RUNTIME_WORKER_FAILED.to_owned())??;
+    run_history_operation(state, move |runtime| {
+        runtime.apply_prepared_mutation(prepared)
     })
     .await
 }
@@ -5958,10 +5979,51 @@ async fn get_clip_thumbnail(
     id: String,
     history_state: State<'_, HistoryRuntimeState>,
 ) -> Result<Option<String>, String> {
-    run_history_operation(history_state.inner().clone(), move |runtime| {
-        runtime.with_connection(|connection| history::get_clip_thumbnail(connection, &id))
+    let state = history_state.inner().clone();
+    let lookup_id = id.clone();
+    let lookup = run_history_operation(state.clone(), move |runtime| {
+        runtime.with_connection(|connection| {
+            history::load_clip_thumbnail_source(connection, &lookup_id)
+        })
     })
-    .await
+    .await?;
+    match lookup {
+        history::ClipThumbnailLookup::Missing => Ok(None),
+        history::ClipThumbnailLookup::Cached(thumbnail_png) => {
+            // 缓存缩略图已受字节上限约束（通常仅数 KB），锁已释放，直接内联编码避免额外线程池切换。
+            Ok(Some(history::encode_thumbnail_data_url(&thumbnail_png)))
+        }
+        history::ClipThumbnailLookup::Source(source) => {
+            // 大图解码、缩放与 PNG/Base64 编码在锁外执行，避免缩略图冷启动阻塞历史查询。
+            let history::ClipThumbnailSource {
+                png: source_png,
+                image_hash,
+                copied_at,
+                updated_at,
+            } = source;
+            let (thumbnail_png, data_url) = tauri::async_runtime::spawn_blocking(move || {
+                let thumbnail_png = history::render_clip_thumbnail_png(&source_png)?;
+                let data_url = history::encode_thumbnail_data_url(&thumbnail_png);
+                Ok::<_, String>((thumbnail_png, data_url))
+            })
+            .await
+            .map_err(|_| HISTORY_RUNTIME_WORKER_FAILED.to_owned())??;
+            let _ = run_history_operation(state, move |runtime| {
+                runtime.with_connection(|connection| {
+                    history::store_clip_thumbnail_if_present(
+                        connection,
+                        &id,
+                        image_hash.as_deref(),
+                        &copied_at,
+                        updated_at.as_deref(),
+                        &thumbnail_png,
+                    )
+                })
+            })
+            .await;
+            Ok(Some(data_url))
+        }
+    }
 }
 
 #[tauri::command]

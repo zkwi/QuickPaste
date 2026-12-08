@@ -24,7 +24,7 @@ const emit = defineEmits<{
 
 const MENU_MARGIN = 6
 const POINTER_GAP = 2
-const FALLBACK_WIDTH = 204
+const FALLBACK_WIDTH = 224
 const FALLBACK_ITEM_HEIGHT = 38
 const menuElement = ref<HTMLElement | null>(null)
 const left = ref(props.x)
@@ -65,6 +65,7 @@ function actionIcon(action: ClipAction) {
 function actionShortcut(action: ClipAction): string | null {
   if (action.id === 'copy') return 'Ctrl+C'
   if (action.id === 'delete') return 'Del'
+  if (action.id === 'paste-plain') return 'Shift+Enter'
   return action.id === 'paste' || action.id === 'paste-preserve' ? 'Enter' : null
 }
 

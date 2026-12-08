@@ -2035,4 +2035,179 @@ describe('quick panel high-frequency interaction', () => {
     await wrapper.vm.$nextTick()
     expect(wrapper.get('[data-manager-clip-id="only-text"]').classes()).toContain('is-checked')
   })
+
+  it('pastes rich clips as plain text with Shift+Enter in quick panel and manager, and supports manager PageDown/PageUp', async () => {
+    wrapper.unmount()
+    const manyItems = [
+      {
+        id: 'rich-1',
+        kind: 'text',
+        title: '富文本',
+        content: 'Plain version',
+        html: '<strong>Plain version</strong>',
+        formats: ['text', 'html'],
+        sourceApp: 'Word',
+        copiedAt: '2026-07-24T03:59:00.000Z',
+        pinned: false,
+        searchTerms: [],
+      },
+      {
+        id: 'img-1',
+        kind: 'image',
+        title: '截图',
+        content: '截图',
+        imageUrl: 'data:image/png;base64,AA==',
+        dimensions: '800 × 600',
+        formats: ['image'],
+        sourceApp: 'Snipping Tool',
+        copiedAt: '2026-07-24T03:58:00.000Z',
+        pinned: false,
+        searchTerms: [],
+      },
+      ...Array.from({ length: 10 }, (_, idx) => ({
+        id: `extra-${idx + 1}`,
+        kind: 'text' as const,
+        title: `条目 ${idx + 1}`,
+        content: `Content ${idx + 1}`,
+        formats: ['text' as const],
+        sourceApp: 'Notepad',
+        copiedAt: `2026-07-24T03:${String(40 - idx).padStart(2, '0')}:00.000Z`,
+        pinned: false,
+        searchTerms: [],
+      })),
+    ]
+    localStorage.setItem('mypaste-demo-items-v1', JSON.stringify(manyItems))
+    wrapper = mount(App, { attachTo: document.body })
+
+    // Search help documents Shift+Enter plain paste.
+    await wrapper.get('[data-testid="search-help-toggle"]').trigger('click')
+    expect(wrapper.get('[data-testid="quick-search-help"]').text()).toContain('Shift+Enter')
+    await wrapper.get('[data-testid="search-help-toggle"]').trigger('click')
+
+    // Shift+Enter on rich clip pastes plain text via pasteText instead of pasteFormats.
+    const search = wrapper.get('[data-testid="search-input"]')
+    dispatchKey(search.element, 'Enter', { shiftKey: true, isComposing: true })
+    await flushPromises()
+    expect(clipboardMocks.pasteText).not.toHaveBeenCalled()
+    expect(clipboardMocks.pasteFormats).not.toHaveBeenCalled()
+
+    dispatchKey(search.element, 'Enter', { shiftKey: true })
+    await flushPromises()
+    expect(clipboardMocks.pasteText).toHaveBeenLastCalledWith('Plain version')
+    expect(clipboardMocks.pasteFormats).not.toHaveBeenCalled()
+
+    // Shift+Enter on the primary button inside ClipPreview also pastes plain text consistently,
+    // while ignoring IME composition and extra modifier combinations.
+    await wrapper.get('[data-testid="preview-clip-rich-1"]').trigger('click')
+    await wrapper.vm.$nextTick()
+    clipboardMocks.pasteText.mockClear()
+    clipboardMocks.pasteFormats.mockClear()
+    const previewPreserveButton = wrapper.get('[data-testid="preview-paste-preserve"]')
+    await previewPreserveButton.trigger('keydown', { key: 'Enter', shiftKey: true, isComposing: true })
+    await previewPreserveButton.trigger('keydown', { key: 'Enter', shiftKey: true, ctrlKey: true })
+    await flushPromises()
+    expect(clipboardMocks.pasteText).not.toHaveBeenCalled()
+    expect(clipboardMocks.pasteFormats).not.toHaveBeenCalled()
+    await previewPreserveButton.trigger('keydown', { key: 'Enter', shiftKey: true })
+    await flushPromises()
+    expect(clipboardMocks.pasteText).toHaveBeenLastCalledWith('Plain version')
+    expect(clipboardMocks.pasteFormats).not.toHaveBeenCalled()
+    await wrapper.get('[data-testid="close-preview"]').trigger('click')
+    await wrapper.vm.$nextTick()
+
+    // Plain Enter still preserves formatting.
+    dispatchKey(search.element, 'Enter')
+    await flushPromises()
+    expect(clipboardMocks.pasteFormats).toHaveBeenLastCalledWith('Plain version', '<strong>Plain version</strong>', undefined)
+
+    // Shift+Enter on image safely falls back to pasteImage.
+    dispatchKey(search.element, 'ArrowDown')
+    await wrapper.vm.$nextTick()
+    dispatchKey(search.element, 'Enter', { shiftKey: true })
+    await flushPromises()
+    expect(clipboardMocks.pasteImage).toHaveBeenLastCalledWith('data:image/png;base64,AA==')
+
+    // Library manager supports Shift+Enter plain paste and PageDown/PageUp navigation.
+    await wrapper.get('[data-testid="open-library"]').trigger('click')
+    await wrapper.vm.$nextTick()
+    const richRow = wrapper.get('[data-manager-clip-id="rich-1"]')
+    ;(richRow.element as HTMLElement).focus()
+    clipboardMocks.pasteText.mockClear()
+    clipboardMocks.pasteFormats.mockClear()
+    dispatchKey(richRow.element, 'Enter', { shiftKey: true })
+    await flushPromises()
+    expect(clipboardMocks.pasteText).toHaveBeenLastCalledWith('Plain version')
+    expect(clipboardMocks.pasteFormats).not.toHaveBeenCalled()
+
+    const firstRow = wrapper.get('[data-manager-clip-id="img-1"]')
+    ;(firstRow.element as HTMLElement).focus()
+    dispatchKey(firstRow.element, 'PageDown')
+    await wrapper.vm.$nextTick()
+    expect(document.activeElement?.getAttribute('data-manager-clip-id')).toBe('extra-7')
+
+    dispatchKey(document.activeElement as Element, 'PageUp')
+    await wrapper.vm.$nextTick()
+    expect(document.activeElement?.getAttribute('data-manager-clip-id')).toBe('img-1')
+  })
+
+  it('shows code language label, exact timestamp tooltip, and content stats in ClipPreview', async () => {
+    wrapper.unmount()
+    const copiedAt = '2026-07-24T03:20:31.000Z'
+    localStorage.setItem('mypaste-demo-items-v1', JSON.stringify([
+      {
+        id: 'code-preview-1',
+        kind: 'code',
+        title: 'app.ts',
+        content: 'const a: number = 1\nconst b: number = 2',
+        sourceApp: 'VS Code',
+        copiedAt,
+        pinned: false,
+        searchTerms: [],
+        formats: ['text'],
+      },
+      {
+        id: 'img-preview-1',
+        kind: 'image',
+        title: '首页截图',
+        content: '首页截图',
+        dimensions: '1920 × 1080',
+        imageUrl: 'data:image/png;base64,AA==',
+        sourceApp: 'Snipping Tool',
+        copiedAt,
+        pinned: false,
+        searchTerms: [],
+        formats: ['image'],
+      },
+    ]))
+    wrapper = mount(App, { attachTo: document.body })
+
+    await wrapper.get('[data-testid="preview-clip-code-preview-1"]').trigger('click')
+    await wrapper.vm.$nextTick()
+    expect(wrapper.get('[data-testid="preview-type"]').text()).toBe('代码 · TypeScript')
+    expect(wrapper.get('[data-testid="preview-stats"]').text()).toBe('39 字符 · 2 行')
+    expect(wrapper.get('.preview-heading p span[title]').attributes('title'))
+      .toBe(formatExactTimestamp(copiedAt, 'zh-CN'))
+
+    await wrapper.get('[data-testid="close-preview"]').trigger('click')
+    await wrapper.vm.$nextTick()
+    await wrapper.get('[data-testid="preview-clip-img-preview-1"]').trigger('click')
+    await wrapper.vm.$nextTick()
+    expect(wrapper.get('.preview-image-title').text()).toContain('1920 × 1080')
+    expect(wrapper.get('.preview-image-title').attributes('title'))
+      .toContain(formatExactTimestamp(copiedAt, 'zh-CN'))
+  })
+
+  it('skips redundant hover-preview clear emits during list scroll and idle mouseleave', async () => {
+    const quickPanel = wrapper.findComponent({ name: 'QuickPanel' })
+    const list = wrapper.get('#clipboard-results')
+    const firstRow = wrapper.get('[data-clip-id="clip-1"]')
+
+    const beforeCount = quickPanel.emitted('hoverPreviewClip')?.length ?? 0
+    await list.trigger('scroll')
+    await firstRow.trigger('mouseleave')
+    await list.trigger('scroll')
+    const afterCount = quickPanel.emitted('hoverPreviewClip')?.length ?? 0
+
+    expect(afterCount).toBe(beforeCount)
+  })
 })

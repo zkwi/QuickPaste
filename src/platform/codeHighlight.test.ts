@@ -100,4 +100,38 @@ describe('code highlight platform', () => {
     })
     await expect(separate.highlight('SELECT 1', 'sql')).resolves.toBeNull()
   })
+
+  it('caches highlighted HTML in a bounded LRU keyed by language and code while skipping huge inputs', async () => {
+    const core = fakeCore()
+    const runtime = createCodeHighlightRuntime({
+      loadCore: vi.fn().mockResolvedValue({ default: core }),
+      languageLoaders: {
+        javascript: vi.fn().mockResolvedValue(languageModule()),
+        typescript: vi.fn().mockResolvedValue(languageModule()),
+      },
+    })
+
+    await expect(runtime.highlight('const a = 1', 'javascript')).resolves.toBe('javascript:const a = 1')
+    await expect(runtime.highlight('const a = 1', 'javascript')).resolves.toBe('javascript:const a = 1')
+    expect(core.highlight).toHaveBeenCalledTimes(1)
+
+    // Same code under another language does not collide with the cached entry.
+    await expect(runtime.highlight('const a = 1', 'typescript')).resolves.toBe('typescript:const a = 1')
+    expect(core.highlight).toHaveBeenCalledTimes(2)
+
+    // Evicts oldest entries past 32 while keeping recently touched entries warm.
+    for (let i = 0; i < 32; i += 1) {
+      await runtime.highlight(`const item${i} = ${i}`, 'javascript')
+    }
+    const callsAfterFill = core.highlight.mock.calls.length
+    await runtime.highlight('const a = 1', 'javascript')
+    expect(core.highlight).toHaveBeenCalledTimes(callsAfterFill + 1)
+
+    // Oversized inputs (> 64 KiB, <= 200 KiB) still highlight but are not retained in cache.
+    const huge = 'x'.repeat(70_000)
+    const callsBeforeHuge = core.highlight.mock.calls.length
+    await expect(runtime.highlight(huge, 'javascript')).resolves.toBe(`javascript:${huge}`)
+    await expect(runtime.highlight(huge, 'javascript')).resolves.toBe(`javascript:${huge}`)
+    expect(core.highlight).toHaveBeenCalledTimes(callsBeforeHuge + 2)
+  })
 })

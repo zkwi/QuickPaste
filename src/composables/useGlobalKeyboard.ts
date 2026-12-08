@@ -71,7 +71,7 @@ export interface GlobalKeyboardActions {
   moveSourceSuggestion: (direction: number) => void
   selectSourceSuggestion: (source: string) => void
   clearQuickSourceFilter: () => void
-  pasteSelectedClip: () => void
+  pasteSelectedClip: (plainOnly?: boolean) => void
   pasteDirectClip: (index: number) => void
   copyClip: (clip: ClipboardItem) => void
   copyPreviewClip: () => void
@@ -342,9 +342,14 @@ export function useGlobalKeyboard(
       actions.selectIndexWithKeyboard(event.key === 'Home' ? 0 : state.visibleItems.length - 1, true)
       return
     }
-    if (isResultNavigationTarget && event.key === 'Enter' && (state.selectedClip || state.hasPendingSearch)) {
+    if (isResultNavigationTarget
+      && event.key === 'Enter'
+      && !event.ctrlKey
+      && !event.altKey
+      && !event.metaKey
+      && (state.selectedClip || state.hasPendingSearch)) {
       event.preventDefault()
-      actions.pasteSelectedClip()
+      actions.pasteSelectedClip(event.shiftKey)
       return
     }
     if (plainSpace && state.selectedClip && (resultPrimary || (isSearchTarget && !state.query))) {

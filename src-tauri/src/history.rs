@@ -1284,6 +1284,9 @@ fn migrate_to_v14(transaction: &Transaction<'_>) -> Result<(), HistoryInitializa
            WHERE permanent = 1;
          CREATE INDEX IF NOT EXISTS clips_kind_age
            ON clips(kind, copied_at DESC, id DESC);
+         CREATE INDEX IF NOT EXISTS clips_collection_age
+           ON clips(collection_id, copied_at DESC, id DESC)
+           WHERE collection_id IS NOT NULL;
          CREATE TABLE IF NOT EXISTS history_meta (
            singleton INTEGER PRIMARY KEY NOT NULL CHECK(singleton = 1),
            clean_shutdown INTEGER NOT NULL DEFAULT 0 CHECK(clean_shutdown IN (0, 1)),
@@ -1305,15 +1308,20 @@ fn ensure_v14_query_indexes(connection: &Connection) -> Result<(), HistoryInitia
              COALESCE(SUM(CASE WHEN type = 'table' AND name = 'clips' THEN 1 ELSE 0 END), 0),
              COALESCE(SUM(CASE WHEN type = 'index' AND name IN (
                  'clips_permanent_age',
-                 'clips_kind_age'
+                 'clips_kind_age',
+                 'clips_collection_age'
              ) THEN 1 ELSE 0 END), 0)
          FROM sqlite_master
          WHERE (type = 'table' AND name = 'clips')
-            OR (type = 'index' AND name IN ('clips_permanent_age', 'clips_kind_age'))",
+            OR (type = 'index' AND name IN (
+                'clips_permanent_age',
+                'clips_kind_age',
+                'clips_collection_age'
+            ))",
         [],
         |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
     )?;
-    if has_clips == 0 || index_count == 2 {
+    if has_clips == 0 || index_count == 3 {
         return Ok(());
     }
     connection.execute_batch(
@@ -1321,7 +1329,10 @@ fn ensure_v14_query_indexes(connection: &Connection) -> Result<(), HistoryInitia
            ON clips(copied_at DESC, id DESC)
            WHERE permanent = 1;
          CREATE INDEX IF NOT EXISTS clips_kind_age
-           ON clips(kind, copied_at DESC, id DESC);",
+           ON clips(kind, copied_at DESC, id DESC);
+         CREATE INDEX IF NOT EXISTS clips_collection_age
+           ON clips(collection_id, copied_at DESC, id DESC)
+           WHERE collection_id IS NOT NULL;",
     )?;
     Ok(())
 }
@@ -1791,6 +1802,40 @@ fn prepare_history_upsert(raw_item: HistoryItem) -> Result<PreparedHistoryUpsert
     })
 }
 
+pub(crate) struct PreparedHistoryMutation {
+    upserts: Vec<PreparedHistoryUpsert>,
+    delete_ids: BTreeSet<String>,
+    policy: CapacityPolicy,
+    affected_apps: BTreeSet<String>,
+}
+
+pub(crate) fn prepare_history_mutation(
+    mutation: HistoryMutation,
+) -> Result<PreparedHistoryMutation, String> {
+    let delete_ids = mutation.delete_ids.into_iter().collect::<BTreeSet<_>>();
+    let mut prepared_upserts = Vec::with_capacity(mutation.upserts.len());
+    let mut affected_apps = BTreeSet::new();
+    for raw_item in mutation.upserts {
+        if raw_item.payload_loaded
+            && raw_item.source_app_icon.is_some()
+            && !raw_item.source_app.is_empty()
+        {
+            affected_apps.insert(raw_item.source_app.clone());
+        }
+        let prepared = prepare_history_upsert(raw_item)?;
+        if delete_ids.contains(&prepared.item.id) {
+            return Err("同一记录不能同时删除和更新".into());
+        }
+        prepared_upserts.push(prepared);
+    }
+    Ok(PreparedHistoryMutation {
+        upserts: prepared_upserts,
+        delete_ids,
+        policy: mutation.policy,
+        affected_apps,
+    })
+}
+
 pub(crate) fn apply_history_mutation(
     connection: &mut Connection,
     mutation: HistoryMutation,
@@ -1803,24 +1848,22 @@ fn apply_history_mutation_initialized(
     connection: &mut Connection,
     mutation: HistoryMutation,
 ) -> Result<HistoryMutationResult, String> {
-    let delete_ids = mutation.delete_ids.into_iter().collect::<BTreeSet<_>>();
-    let mut prepared_upserts = Vec::with_capacity(mutation.upserts.len());
-    for raw_item in mutation.upserts {
-        let prepared = prepare_history_upsert(raw_item)?;
-        if delete_ids.contains(&prepared.item.id) {
-            return Err("同一记录不能同时删除和更新".into());
-        }
-        prepared_upserts.push(prepared);
-    }
+    let prepared = prepare_history_mutation(mutation)?;
+    apply_prepared_history_mutation_initialized(connection, prepared)
+}
 
+fn apply_prepared_history_mutation_initialized(
+    connection: &mut Connection,
+    prepared: PreparedHistoryMutation,
+) -> Result<HistoryMutationResult, String> {
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|error| error.to_string())?;
     let result = apply_history_mutation_in_transaction(
         &transaction,
-        prepared_upserts,
-        delete_ids,
-        &mutation.policy,
+        prepared.upserts,
+        prepared.delete_ids,
+        &prepared.policy,
     );
 
     match result {
@@ -3444,23 +3487,34 @@ fn cached_thumbnail_png(connection: &Connection, id: &str) -> Result<Option<Vec<
     Ok(png.filter(|png| thumbnail_png_header_is_safe(png)))
 }
 
-pub(crate) fn get_clip_thumbnail(
+pub(crate) struct ClipThumbnailSource {
+    pub(crate) png: Vec<u8>,
+    pub(crate) image_hash: Option<String>,
+    pub(crate) copied_at: String,
+    pub(crate) updated_at: Option<String>,
+}
+
+pub(crate) enum ClipThumbnailLookup {
+    Cached(Vec<u8>),
+    Source(ClipThumbnailSource),
+    Missing,
+}
+
+pub(crate) fn load_clip_thumbnail_source(
     connection: &Connection,
     id: &str,
-) -> Result<Option<String>, String> {
+) -> Result<ClipThumbnailLookup, String> {
     if !history_id_is_cursor_safe(id) {
-        return Ok(None);
+        return Ok(ClipThumbnailLookup::Missing);
     }
     if let Some(thumbnail_png) = cached_thumbnail_png(connection, id)? {
-        return Ok(Some(format!(
-            "data:image/png;base64,{}",
-            STANDARD.encode(thumbnail_png)
-        )));
+        return Ok(ClipThumbnailLookup::Cached(thumbnail_png));
     }
 
     let stored = connection
         .query_row(
-            "SELECT length(clip_formats.data), clip_formats.data
+            "SELECT length(clip_formats.data), clip_formats.data,
+                    clips.image_hash, clips.copied_at, clips.updated_at
              FROM clips
              JOIN clip_formats ON clip_formats.clip_id = clips.id
              WHERE clips.id = ?1 AND clips.kind = 'image'
@@ -3470,30 +3524,99 @@ pub(crate) fn get_clip_thumbnail(
                 Ok((
                     row.get::<_, Option<i64>>(0)?,
                     row.get::<_, Option<Vec<u8>>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
                 ))
             },
         )
         .optional()
         .map_err(|error| error.to_string())?;
-    let Some((Some(length), Some(png))) = stored else {
-        return Ok(None);
+    let Some((Some(length), Some(png), image_hash, copied_at, updated_at)) = stored else {
+        return Ok(ClipThumbnailLookup::Missing);
     };
     if !(1..=HISTORY_IMAGE_BLOB_MAX_BYTES as i64).contains(&length)
         || usize::try_from(length).ok() != Some(png.len())
     {
         return Err("图片缩略图源数据超过安全边界".to_owned());
     }
+    Ok(ClipThumbnailLookup::Source(ClipThumbnailSource {
+        png,
+        image_hash,
+        copied_at,
+        updated_at,
+    }))
+}
 
-    let thumbnail_png = generate_thumbnail_png(&png)?;
-    let _ = connection.execute(
-        "INSERT INTO clip_thumbnails(clip_id, thumbnail_png) VALUES (?1, ?2)
-         ON CONFLICT(clip_id) DO UPDATE SET thumbnail_png = excluded.thumbnail_png",
-        params![id, &thumbnail_png],
-    );
-    Ok(Some(format!(
-        "data:image/png;base64,{}",
-        STANDARD.encode(thumbnail_png)
-    )))
+pub(crate) fn render_clip_thumbnail_png(source_png: &[u8]) -> Result<Vec<u8>, String> {
+    generate_thumbnail_png(source_png)
+}
+
+pub(crate) fn encode_thumbnail_data_url(thumbnail_png: &[u8]) -> String {
+    format!("data:image/png;base64,{}", STANDARD.encode(thumbnail_png))
+}
+
+pub(crate) fn store_clip_thumbnail_if_present(
+    connection: &Connection,
+    id: &str,
+    expected_image_hash: Option<&str>,
+    expected_copied_at: &str,
+    expected_updated_at: Option<&str>,
+    thumbnail_png: &[u8],
+) -> Result<bool, String> {
+    if !history_id_is_cursor_safe(id) || !thumbnail_png_header_is_safe(thumbnail_png) {
+        return Ok(false);
+    }
+    let changed = connection
+        .execute(
+            "INSERT INTO clip_thumbnails(clip_id, thumbnail_png)
+             SELECT clips.id, ?2
+             FROM clips
+             WHERE clips.id = ?1
+               AND clips.kind = 'image'
+               AND clips.image_hash IS ?3
+               AND clips.copied_at = ?4
+               AND clips.updated_at IS ?5
+             ON CONFLICT(clip_id) DO UPDATE SET thumbnail_png = excluded.thumbnail_png
+             WHERE typeof(clip_thumbnails.thumbnail_png) != 'blob'
+                OR length(clip_thumbnails.thumbnail_png) NOT BETWEEN 1 AND ?6
+                OR substr(clip_thumbnails.thumbnail_png, 1, 8) != X'89504E470D0A1A0A'",
+            params![
+                id,
+                thumbnail_png,
+                expected_image_hash,
+                expected_copied_at,
+                expected_updated_at,
+                HISTORY_THUMBNAIL_PNG_MAX_BYTES as i64,
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(changed > 0)
+}
+
+#[cfg(test)]
+pub(crate) fn get_clip_thumbnail(
+    connection: &Connection,
+    id: &str,
+) -> Result<Option<String>, String> {
+    match load_clip_thumbnail_source(connection, id)? {
+        ClipThumbnailLookup::Missing => Ok(None),
+        ClipThumbnailLookup::Cached(thumbnail_png) => {
+            Ok(Some(encode_thumbnail_data_url(&thumbnail_png)))
+        }
+        ClipThumbnailLookup::Source(source) => {
+            let thumbnail_png = render_clip_thumbnail_png(&source.png)?;
+            let _ = store_clip_thumbnail_if_present(
+                connection,
+                id,
+                source.image_hash.as_deref(),
+                &source.copied_at,
+                source.updated_at.as_deref(),
+                &thumbnail_png,
+            );
+            Ok(Some(encode_thumbnail_data_url(&thumbnail_png)))
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -4060,17 +4183,26 @@ fn history_query_predicate(query: &HistoryQuery) -> (String, String, Vec<Value>)
             predicates.push("clips.collection_id IS NULL".to_owned());
         }
         CollectionScope::Collection { id } => {
-            predicates.push("clips.collection_id = ?".to_owned());
+            // 显式保留 IS NOT NULL，确保 prepare 阶段使用参数化绑定时仍稳定命中部分索引 clips_collection_age。
+            predicates
+                .push("clips.collection_id IS NOT NULL AND clips.collection_id = ?".to_owned());
             parameters.push(Value::Text(id.clone()));
         }
     }
     if let Some(pinned) = query.pinned {
-        predicates.push("clips.pinned = ?".to_owned());
-        parameters.push(Value::Integer(i64::from(pinned)));
+        predicates.push(if pinned {
+            "clips.pinned = 1".to_owned()
+        } else {
+            "clips.pinned = 0".to_owned()
+        });
     }
     if let Some(permanent) = query.permanent {
-        predicates.push("clips.permanent = ?".to_owned());
-        parameters.push(Value::Integer(i64::from(permanent)));
+        // 布尔字面量让 SQLite 在 prepare 阶段命中部分索引 clips_permanent_age（WHERE permanent = 1）。
+        predicates.push(if permanent {
+            "clips.permanent = 1".to_owned()
+        } else {
+            "clips.permanent = 0".to_owned()
+        });
     }
     let mut fts_terms = Vec::new();
     for (index, term) in terms.into_iter().enumerate() {
@@ -4521,12 +4653,14 @@ where
     let cursor = query.cursor.as_deref().map(decode_cursor).transpose()?;
     let (from, predicate, parameters) = history_query_predicate(&query);
     let query_global_counts = |connection: &Connection| -> Result<HistoryGlobalCounts, String> {
+        // 三个标量子查询各自命中覆盖索引（clips_copied_at_id / clips_pinned_age / clips_kind_age），
+        // 避免扫描包含正文的 clips 主表数据页。
         let (all, pinned, image) = connection
             .query_row(
-                "SELECT COUNT(*),
-                        COALESCE(SUM(CASE WHEN pinned = 1 THEN 1 ELSE 0 END), 0),
-                        COALESCE(SUM(CASE WHEN kind = 'image' THEN 1 ELSE 0 END), 0)
-                 FROM clips",
+                "SELECT
+                     (SELECT COUNT(*) FROM clips),
+                     (SELECT COUNT(*) FROM clips WHERE pinned = 1),
+                     (SELECT COUNT(*) FROM clips WHERE kind = 'image')",
                 [],
                 |row| {
                     Ok((
@@ -4543,11 +4677,33 @@ where
             image: usize::try_from(image).map_err(|error| error.to_string())?,
         })
     };
+    let single_tab_first_page = cursor.is_none()
+        && from == "clips"
+        && query.text.is_empty()
+        && query.source_apps.is_empty()
+        && query.collection == CollectionScope::Any {}
+        && query.permanent.is_none();
     let (total_count, global_counts) =
-        if cursor.is_none() && from == "clips" && predicate == "1 = 1" && parameters.is_empty() {
-            // 无筛选首页直接复用单条全局聚合查询，同时得到 total_count 与 global_counts。
+        if single_tab_first_page && query.pinned.is_none() && query.kinds.is_empty() {
+            // 无筛选首页直接复用索引覆盖全局聚合查询，同时得到 total_count 与 global_counts。
             let counts = query_global_counts(connection)?;
             let total = u64::try_from(counts.all).map_err(|error| error.to_string())?;
+            after_count();
+            (total, Some(counts))
+        } else if single_tab_first_page && query.pinned == Some(true) && query.kinds.is_empty() {
+            // 「已固定」首页直接复用 global_counts.pinned，避免重复计数查询。
+            let counts = query_global_counts(connection)?;
+            let total = u64::try_from(counts.pinned).map_err(|error| error.to_string())?;
+            after_count();
+            (total, Some(counts))
+        } else if single_tab_first_page
+            && query.pinned.is_none()
+            && query.kinds.len() == 1
+            && query.kinds[0] == "image"
+        {
+            // 「图片」首页直接复用 global_counts.image，避免重复计数查询。
+            let counts = query_global_counts(connection)?;
+            let total = u64::try_from(counts.image).map_err(|error| error.to_string())?;
             after_count();
             (total, Some(counts))
         } else {
@@ -6366,26 +6522,37 @@ impl HistoryRuntime {
         query_history_with_icon_cache(connection, query, &mut self.source_app_icon_cache)
     }
 
-    pub(crate) fn apply_mutation(
+    pub(crate) fn ensure_writable(&mut self) -> Result<(), String> {
+        let _ = self.retry_pending_cleanup();
+        if self.connection.is_none() {
+            return Err("历史数据库当前处于只读错误状态".to_owned());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn apply_prepared_mutation(
         &mut self,
-        mutation: HistoryMutation,
+        mut prepared: PreparedHistoryMutation,
     ) -> Result<HistoryMutationResult, String> {
-        let affected_apps = mutation
-            .upserts
-            .iter()
-            .filter(|item| {
-                item.payload_loaded && item.source_app_icon.is_some() && !item.source_app.is_empty()
-            })
-            .map(|item| item.source_app.clone())
-            .collect::<BTreeSet<_>>();
-        let result = self
-            .with_connection(|connection| apply_history_mutation_initialized(connection, mutation));
+        let affected_apps = std::mem::take(&mut prepared.affected_apps);
+        let result = self.with_connection(|connection| {
+            apply_prepared_history_mutation_initialized(connection, prepared)
+        });
         if result.is_ok() {
             for source_app in affected_apps {
                 self.source_app_icon_cache.invalidate(&source_app);
             }
         }
         result
+    }
+
+    pub(crate) fn apply_mutation(
+        &mut self,
+        mutation: HistoryMutation,
+    ) -> Result<HistoryMutationResult, String> {
+        self.ensure_writable()?;
+        let prepared = prepare_history_mutation(mutation)?;
+        self.apply_prepared_mutation(prepared)
     }
 
     pub(crate) fn apply_batch(
@@ -17223,6 +17390,305 @@ mod tests {
         ));
 
         drop(reopened);
+        drop(runtime);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn pinned_collection_and_global_count_queries_use_covering_indexes_and_backfill_legacy_v14() {
+        let directory = temporary_history_directory("v14-pinned-collection-indexes");
+        let live_path = directory.join("history.sqlite3");
+        let mut runtime = HistoryRuntime::open(directory.clone()).expect("open runtime");
+        let collection = runtime
+            .with_connection(|connection| create_history_collection(connection, "Work"))
+            .expect("create collection");
+        let mut pinned_clip = text_item("pin-1", "2026-07-01T00:01:00.000Z");
+        pinned_clip.pinned = true;
+        pinned_clip.permanent = true;
+        pinned_clip.collection_id = Some(collection.id.clone());
+        let mut image_clip = image_item(
+            "img-1",
+            "2026-07-01T00:02:00.000Z",
+            &rgba_png_bytes([10, 20, 30, 255]),
+        );
+        image_clip.collection_id = Some(collection.id.clone());
+        let ordinary_clip = text_item("ord-1", "2026-07-01T00:03:00.000Z");
+        runtime
+            .apply_mutation(mutation(
+                vec![pinned_clip, image_clip, ordinary_clip],
+                CapacityPolicy::default(),
+            ))
+            .expect("seed clips");
+
+        let collection_id = collection.id.clone();
+        runtime
+            .with_connection(|connection| {
+                // 使用 history_query_predicate 生成的真实参数化 SQL 验证执行计划，防止部分索引被 `?` 绑定绕过。
+                for (query, expected_index) in [
+                    (
+                        HistoryQuery {
+                            pinned: Some(true),
+                            ..HistoryQuery::default()
+                        },
+                        "clips_pinned_age",
+                    ),
+                    (
+                        HistoryQuery {
+                            permanent: Some(true),
+                            ..HistoryQuery::default()
+                        },
+                        "clips_permanent_age",
+                    ),
+                    (
+                        HistoryQuery {
+                            kinds: vec!["image".to_owned()],
+                            ..HistoryQuery::default()
+                        },
+                        "clips_kind_age",
+                    ),
+                    (
+                        HistoryQuery {
+                            collection: CollectionScope::Collection {
+                                id: collection_id.clone(),
+                            },
+                            ..HistoryQuery::default()
+                        },
+                        "clips_collection_age",
+                    ),
+                ] {
+                    let normalized = normalize_history_query(query)?;
+                    let (from, predicate, mut parameters) = history_query_predicate(&normalized);
+                    parameters.push(Value::Integer(i64::from(normalized.limit) + 1));
+                    let sql = format!(
+                        "EXPLAIN QUERY PLAN SELECT clips.id FROM {from} WHERE {predicate} ORDER BY clips.copied_at DESC, clips.id DESC LIMIT ?"
+                    );
+                    let mut statement = connection.prepare(&sql).map_err(|error| error.to_string())?;
+                    let details = statement
+                        .query_map(params_from_iter(parameters.iter()), |row| row.get::<_, String>(3))
+                        .map_err(|error| error.to_string())?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|error| error.to_string())?
+                        .join(" | ");
+                    assert!(
+                        details.contains(expected_index),
+                        "expected index {expected_index} in plan `{details}` for sql `{sql}`"
+                    );
+                    assert!(
+                        !details.contains("USE TEMP B-TREE"),
+                        "unexpected temp B-tree sort in plan `{details}` for sql `{sql}`"
+                    );
+                }
+
+                // 全局计数标量子查询应全部走覆盖索引，避免扫描 clips 主表正文页。
+                let mut count_plan_stmt = connection
+                    .prepare(
+                        "EXPLAIN QUERY PLAN SELECT
+                             (SELECT COUNT(*) FROM clips),
+                             (SELECT COUNT(*) FROM clips WHERE pinned = 1),
+                             (SELECT COUNT(*) FROM clips WHERE kind = 'image')",
+                    )
+                    .map_err(|error| error.to_string())?;
+                let count_plan = count_plan_stmt
+                    .query_map([], |row| row.get::<_, String>(3))
+                    .map_err(|error| error.to_string())?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|error| error.to_string())?
+                    .join(" | ");
+                assert!(
+                    count_plan.contains("clips_pinned_age")
+                        && count_plan.contains("clips_kind_age")
+                        && count_plan.contains("USING COVERING INDEX"),
+                    "expected covering index scans in global count plan `{count_plan}`"
+                );
+                Ok(())
+            })
+            .expect("verify covering index plans");
+
+        let pinned_page = runtime
+            .query_history(HistoryQuery {
+                pinned: Some(true),
+                ..HistoryQuery::default()
+            })
+            .expect("query pinned page");
+        assert_eq!(pinned_page.total_count, 1);
+        assert_eq!(
+            pinned_page.global_counts,
+            Some(HistoryGlobalCounts {
+                all: 3,
+                pinned: 1,
+                image: 1,
+            })
+        );
+
+        let image_page = runtime
+            .query_history(HistoryQuery {
+                kinds: vec!["image".to_owned()],
+                ..HistoryQuery::default()
+            })
+            .expect("query image page");
+        assert_eq!(image_page.total_count, 1);
+        assert_eq!(image_page.global_counts, pinned_page.global_counts);
+
+        assert!(runtime
+            .prepare_clean_shutdown()
+            .expect("clean shutdown before dropping new index"));
+        drop(runtime);
+
+        // 模拟旧版 v0.27.0 库（缺少 clips_collection_age），快启自动补建，且保留 v8 clips_pinned_age 定义不变。
+        let legacy_conn = Connection::open(&live_path).expect("open legacy v14 file");
+        legacy_conn
+            .execute_batch("DROP INDEX clips_collection_age;")
+            .expect("drop new index");
+        drop(legacy_conn);
+
+        let mut reopened = HistoryRuntime::open(directory.clone()).expect("fast reopen legacy v14");
+        assert!(matches!(
+            reopened.startup_verification_state(),
+            StartupVerificationState::PendingBackground { .. }
+        ));
+        let (count, pinned_index_sql): (i64, String) = reopened
+            .with_connection(|connection| {
+                let count = connection
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master
+                         WHERE type = 'index' AND name IN (
+                             'clips_permanent_age',
+                             'clips_kind_age',
+                             'clips_collection_age'
+                         )",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(|error| error.to_string())?;
+                let pinned_sql = connection
+                    .query_row(
+                        "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'clips_pinned_age'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(|error| error.to_string())?;
+                Ok((count, pinned_sql))
+            })
+            .expect("count backfilled indexes");
+        assert_eq!(count, 3);
+        assert!(
+            pinned_index_sql.contains("(pinned, copied_at DESC, id DESC)"),
+            "v8 clips_pinned_age schema must remain intact, got `{pinned_index_sql}`"
+        );
+
+        drop(reopened);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn split_thumbnail_helpers_handle_cache_miss_concurrent_replace_and_deletion() {
+        let directory = temporary_history_directory("split-thumbnail-helpers");
+        let mut runtime = HistoryRuntime::open(directory.clone()).expect("open runtime");
+        let image_clip = image_item(
+            "thumb-1",
+            "2026-07-01T00:00:00.000Z",
+            &rgba_png_bytes([40, 80, 120, 255]),
+        );
+        runtime
+            .apply_mutation(mutation(vec![image_clip], CapacityPolicy::default()))
+            .expect("seed image clip");
+
+        // 清空缓存缩略图以模拟冷启动未命中，验证拆分后的读取 -> 锁外渲染 -> 写回路径。
+        runtime
+            .with_connection(|connection| {
+                connection
+                    .execute("DELETE FROM clip_thumbnails WHERE clip_id = 'thumb-1'", [])
+                    .map_err(|error| error.to_string())?;
+                Ok(())
+            })
+            .expect("clear thumbnail cache row");
+
+        let lookup = runtime
+            .with_connection(|connection| load_clip_thumbnail_source(connection, "thumb-1"))
+            .expect("load thumbnail source");
+        let ClipThumbnailLookup::Source(source) = lookup else {
+            panic!("expected ClipThumbnailLookup::Source after cache eviction");
+        };
+        let rendered = render_clip_thumbnail_png(&source.png).expect("render thumbnail off-lock");
+        let data_url = encode_thumbnail_data_url(&rendered);
+        assert!(data_url.starts_with("data:image/png;base64,"));
+
+        let stored = runtime
+            .with_connection(|connection| {
+                store_clip_thumbnail_if_present(
+                    connection,
+                    "thumb-1",
+                    source.image_hash.as_deref(),
+                    &source.copied_at,
+                    source.updated_at.as_deref(),
+                    &rendered,
+                )
+            })
+            .expect("store rendered thumbnail");
+        assert!(stored);
+        let cached = runtime
+            .with_connection(|connection| load_clip_thumbnail_source(connection, "thumb-1"))
+            .expect("reload cached thumbnail");
+        assert!(matches!(cached, ClipThumbnailLookup::Cached(_)));
+
+        // 若渲染期间同一 id 被替换为另一张图片（即使无 image_hash），旧缩略图写回必须被拒绝，不得覆盖新缩略图。
+        let replaced_clip = image_item(
+            "thumb-1",
+            "2026-07-01T00:01:00.000Z",
+            &rgba_png_bytes([220, 30, 60, 255]),
+        );
+        runtime
+            .apply_mutation(mutation(vec![replaced_clip], CapacityPolicy::default()))
+            .expect("replace image clip with different content");
+        let ClipThumbnailLookup::Cached(replacement_thumbnail) = runtime
+            .with_connection(|connection| load_clip_thumbnail_source(connection, "thumb-1"))
+            .expect("read replacement thumbnail")
+        else {
+            panic!("expected cached thumbnail for replacement image");
+        };
+        let stored_stale = runtime
+            .with_connection(|connection| {
+                store_clip_thumbnail_if_present(
+                    connection,
+                    "thumb-1",
+                    source.image_hash.as_deref(),
+                    &source.copied_at,
+                    source.updated_at.as_deref(),
+                    &rendered,
+                )
+            })
+            .expect("stale writeback should be skipped cleanly");
+        assert!(!stored_stale);
+        let ClipThumbnailLookup::Cached(after_stale_attempt) = runtime
+            .with_connection(|connection| load_clip_thumbnail_source(connection, "thumb-1"))
+            .expect("re-read replacement thumbnail")
+        else {
+            panic!("expected replacement thumbnail to remain cached");
+        };
+        assert_eq!(after_stale_attempt, replacement_thumbnail);
+
+        // 若渲染期间目标记录被并发删除，写回必须安全忽略而非触发外键错误。
+        runtime
+            .apply_mutation(HistoryMutation {
+                upserts: Vec::new(),
+                delete_ids: vec!["thumb-1".to_owned()],
+                policy: CapacityPolicy::default(),
+            })
+            .expect("delete image clip");
+        let stored_after_delete = runtime
+            .with_connection(|connection| {
+                store_clip_thumbnail_if_present(
+                    connection,
+                    "thumb-1",
+                    source.image_hash.as_deref(),
+                    &source.copied_at,
+                    source.updated_at.as_deref(),
+                    &rendered,
+                )
+            })
+            .expect("ignore deleted clip without fk error");
+        assert!(!stored_after_delete);
+
         drop(runtime);
         let _ = fs::remove_dir_all(&directory);
     }
