@@ -1503,7 +1503,10 @@ fn clipboard_error_is_retryable(error: &ClipboardError) -> bool {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn read_clipboard_snapshot(clipboard: &mut Clipboard) -> ClipboardReadAttempt<ClipboardSnapshot> {
+fn read_clipboard_snapshot(
+    clipboard: &mut Clipboard,
+    _fallback_sequence: Option<u64>,
+) -> ClipboardReadAttempt<ClipboardSnapshot> {
     let text_retryable = match clipboard.get_text() {
         Ok(text) if !text.is_empty() => {
             return ClipboardReadAttempt::Captured {
@@ -1679,27 +1682,31 @@ fn complete_windows_native_png_read(
 }
 
 #[cfg(target_os = "windows")]
-fn read_clipboard_snapshot(clipboard: &mut Clipboard) -> ClipboardReadAttempt<ClipboardSnapshot> {
-    let (omitted_package, image_before) = match clipboard_formats::read_format_package() {
-        clipboard_formats::PackageReadOutcome::Captured { package, sequence } => {
-            return ClipboardReadAttempt::Captured {
-                snapshot: ClipboardSnapshot::Package(package),
-                sequence,
-            };
-        }
-        clipboard_formats::PackageReadOutcome::Retryable => {
-            return ClipboardReadAttempt::Retryable;
-        }
-        clipboard_formats::PackageReadOutcome::Suppressed { package, sequence } => {
-            return ClipboardReadAttempt::Ignored { package, sequence };
-        }
-        clipboard_formats::PackageReadOutcome::Ignored { package, sequence } => {
-            if !clipboard_package_allows_image_fallback(&package) {
+fn read_clipboard_snapshot(
+    clipboard: &mut Clipboard,
+    fallback_sequence: Option<u64>,
+) -> ClipboardReadAttempt<ClipboardSnapshot> {
+    let (omitted_package, image_before) =
+        match clipboard_formats::read_format_package(fallback_sequence) {
+            clipboard_formats::PackageReadOutcome::Captured { package, sequence } => {
+                return ClipboardReadAttempt::Captured {
+                    snapshot: ClipboardSnapshot::Package(package),
+                    sequence,
+                };
+            }
+            clipboard_formats::PackageReadOutcome::Retryable => {
+                return ClipboardReadAttempt::Retryable;
+            }
+            clipboard_formats::PackageReadOutcome::Suppressed { package, sequence } => {
                 return ClipboardReadAttempt::Ignored { package, sequence };
             }
-            (package, sequence)
-        }
-    };
+            clipboard_formats::PackageReadOutcome::Ignored { package, sequence } => {
+                if !clipboard_package_allows_image_fallback(&package) {
+                    return ClipboardReadAttempt::Ignored { package, sequence };
+                }
+                (package, sequence)
+            }
+        };
 
     // clipboard-win guard 已由 read_format_package 释放；优先直读原生 PNG 避免二次编码。
     let omitted_package = match complete_windows_native_png_read(
@@ -1753,22 +1760,22 @@ fn read_clipboard_snapshot(clipboard: &mut Clipboard) -> ClipboardReadAttempt<Cl
 fn retry_clipboard_snapshot_read<T>(
     attempts: usize,
     delay: Duration,
-    read: impl FnMut() -> ClipboardReadAttempt<T>,
+    mut read: impl FnMut() -> ClipboardReadAttempt<T>,
 ) -> ClipboardReadOutcome<T> {
     if attempts == 0 {
         return ClipboardReadOutcome::Exhausted;
     }
     let delays = vec![delay; attempts - 1];
-    retry_clipboard_snapshot_read_with_delays(&delays, read)
+    retry_clipboard_snapshot_read_with_delays(&delays, |_| read())
 }
 
 fn retry_clipboard_snapshot_read_with_delays<T>(
     delays: &[Duration],
-    mut read: impl FnMut() -> ClipboardReadAttempt<T>,
+    mut read: impl FnMut(bool) -> ClipboardReadAttempt<T>,
 ) -> ClipboardReadOutcome<T> {
     let attempts = delays.len() + 1;
     for attempt in 0..attempts {
-        match read() {
+        match read(attempt == delays.len()) {
             ClipboardReadAttempt::Captured { snapshot, sequence } => {
                 return ClipboardReadOutcome::Captured { snapshot, sequence };
             }
@@ -1898,6 +1905,13 @@ impl ClipboardReadBackoff {
             delay_index,
             required_format_failures,
             retry_at: now + CLIPBOARD_READ_BACKOFF[delay_index],
+        })
+    }
+
+    fn file_fallback_sequence(&self, observed: Option<u64>) -> Option<u64> {
+        self.sequence.filter(|_| {
+            self.sequence == observed
+                && self.required_format_failures + 1 >= REQUIRED_FORMAT_FAILURE_LIMIT
         })
     }
 
@@ -2043,9 +2057,9 @@ fn snapshot_payload(
             files: Vec::new(),
             omitted_formats: Vec::new(),
         }),
-        ClipboardSnapshot::Package(package) => {
-            let omitted_formats = package.omitted_formats.clone();
-            let payload = clipboard_formats::package_payload(&package)?;
+        ClipboardSnapshot::Package(mut package) => {
+            let omitted_formats = std::mem::take(&mut package.omitted_formats);
+            let payload = clipboard_formats::package_payload(package)?;
             Some(CapturedClipboardPayload {
                 kind: payload.kind,
                 content: payload.content,
@@ -2540,13 +2554,23 @@ fn set_window_mode_internal(
     Ok(())
 }
 
+fn enter_library_mode(app: &AppHandle) -> Result<(), String> {
+    // 托盘已切到管理窗口时，前端的模式确认不应再次改变尺寸或覆盖用户的位置。
+    if app.state::<CurrentWindowMode>().get() != WindowMode::Library {
+        set_window_mode_internal(app, WindowMode::Library, None, None)?;
+        clear_paste_target_and_notify(app, &app.state::<PasteTarget>());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn set_window_mode(mode: String, app: AppHandle) -> Result<(), String> {
     let mode = WindowMode::parse(&mode)?;
-    set_window_mode_internal(&app, mode, None, None)?;
     if mode == WindowMode::Library {
-        clear_paste_target_and_notify(&app, &app.state::<PasteTarget>());
-    } else if app.state::<QuickPanelPinned>().0.load(Ordering::Relaxed) {
+        return enter_library_mode(&app);
+    }
+    set_window_mode_internal(&app, mode, None, None)?;
+    if app.state::<QuickPanelPinned>().0.load(Ordering::Relaxed) {
         refresh_pinned_paste_target(&app, &app.state::<PasteTarget>());
     }
     Ok(())
@@ -4568,10 +4592,22 @@ impl ClipboardMonitorProcessor {
         }
 
         let previous_backoff = self.backoff.take();
-        let outcome =
-            retry_clipboard_snapshot_read_with_delays(&CLIPBOARD_READ_RETRY_DELAYS, || {
-                read_clipboard_snapshot(&mut self.clipboard)
-            });
+        let fallback_sequence = previous_backoff
+            .as_ref()
+            .and_then(|state| state.file_fallback_sequence(sequence));
+        let outcome = retry_clipboard_snapshot_read_with_delays(
+            &CLIPBOARD_READ_RETRY_DELAYS,
+            |last_attempt| {
+                read_clipboard_snapshot(
+                    &mut self.clipboard,
+                    if last_attempt {
+                        fallback_sequence
+                    } else {
+                        None
+                    },
+                )
+            },
+        );
         if let Some(candidate) = monitor_omission_candidate(&outcome) {
             log::debug!(
                 "剪贴板变更仅包含无法捕获的格式: sequence={:?}, omitted={:?}",
@@ -5136,14 +5172,13 @@ enum TrayLibrarySection {
     Settings,
 }
 
-fn open_library_from_tray(app: &AppHandle, section: TrayLibrarySection) {
+fn open_library_from_tray(app: &AppHandle, notify: impl FnOnce() -> tauri::Result<()>) {
     let result = if app.state::<OnboardingWindowActive>().get() {
         present_onboarding_window(app)
     } else {
-        present_main_window(app).and_then(|()| {
-            app.emit(LIBRARY_OPEN_REQUESTED_EVENT, section)
-                .map_err(|error| error.to_string())
-        })
+        enter_library_mode(app)
+            .and_then(|()| present_main_window(app))
+            .and_then(|()| notify().map_err(|error| error.to_string()))
     };
     if let Err(error) = result {
         log::warn!("无法从托盘打开完整窗口: {error}");
@@ -5274,13 +5309,6 @@ fn activate_quick_panel_from_foreground(
             });
         }
     }
-}
-
-fn show_main_window(app: &AppHandle) {
-    if let Some(target) = app.try_state::<PasteTarget>() {
-        clear_paste_target_and_notify(app, &target);
-    }
-    let _ = show_quick_panel(app, None, None, false, None);
 }
 
 fn show_quick_panel(
@@ -7139,8 +7167,12 @@ pub fn run() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(move |app, event| match event.id.as_ref() {
                     "show" => activate_quick_panel_from_foreground(app, Some(Instant::now()), true),
-                    "show-library" => open_library_from_tray(app, TrayLibrarySection::All),
-                    "show-settings" => open_library_from_tray(app, TrayLibrarySection::Settings),
+                    "show-library" => open_library_from_tray(app, || {
+                        app.emit(LIBRARY_OPEN_REQUESTED_EVENT, TrayLibrarySection::All)
+                    }),
+                    "show-settings" => open_library_from_tray(app, || {
+                        app.emit(LIBRARY_OPEN_REQUESTED_EVENT, TrayLibrarySection::Settings)
+                    }),
                     "toggle-capture" => {
                         let control = app.state::<CaptureControl>();
                         let paused = !control.0.fetch_xor(true, Ordering::Relaxed);
@@ -7148,8 +7180,7 @@ pub fn run() {
                         let _ = app.emit(CAPTURE_STATE_EVENT, CaptureStatePayload { paused });
                     }
                     "check-update" => {
-                        show_main_window(app);
-                        let _ = app.emit(UPDATE_CHECK_REQUESTED_EVENT, ());
+                        open_library_from_tray(app, || app.emit(UPDATE_CHECK_REQUESTED_EVENT, ()))
                     }
                     "quit" => request_app_quit(app),
                     _ => {}
@@ -9177,10 +9208,10 @@ mod tests {
             .0;
 
         assert!(single_instance_handler.contains("activate_quick_panel_from_foreground("));
-        assert!(!single_instance_handler.contains("show_main_window("));
+        assert!(!single_instance_handler.contains("open_library_from_tray("));
         assert!(shortcut_handler.contains("activate_quick_panel_from_foreground("));
         assert!(tray_handler.contains("activate_quick_panel_from_foreground("));
-        assert!(!tray_handler.contains("show_main_window("));
+        assert!(!tray_handler.contains("open_library_from_tray("));
     }
 
     #[test]
@@ -9753,6 +9784,28 @@ mod tests {
             serde_json::to_value(TrayLibrarySection::Settings).unwrap(),
             "settings"
         );
+        let source = include_str!("lib.rs");
+        let open = source
+            .split_once("fn open_library_from_tray(")
+            .unwrap()
+            .1
+            .split_once("fn current_quick_panel_session_id(")
+            .unwrap()
+            .0;
+        assert!(
+            open.find("enter_library_mode(app)").unwrap()
+                < open.find("present_main_window(app)").unwrap()
+        );
+        let menu = source
+            .split_once(".on_menu_event(")
+            .unwrap()
+            .1
+            .split_once(".on_tray_icon_event(")
+            .unwrap()
+            .0;
+        assert_eq!(menu.matches("open_library_from_tray(").count(), 3);
+        assert!(!menu.contains("show_quick_panel("));
+        assert!(menu.contains("UPDATE_CHECK_REQUESTED_EVENT"));
     }
 
     #[test]
@@ -9959,7 +10012,8 @@ mod tests {
         let zero_delays = [Duration::ZERO; 4];
         let mut attempts = 0usize;
         let exhausted: ClipboardReadOutcome<u32> =
-            retry_clipboard_snapshot_read_with_delays(&zero_delays, || {
+            retry_clipboard_snapshot_read_with_delays(&zero_delays, |last_attempt| {
+                assert_eq!(last_attempt, attempts == zero_delays.len());
                 attempts += 1;
                 ClipboardReadAttempt::Retryable
             });
@@ -9967,7 +10021,7 @@ mod tests {
         assert_eq!(attempts, zero_delays.len() + 1);
 
         let mut early_attempts = 0usize;
-        let captured = retry_clipboard_snapshot_read_with_delays(&zero_delays, || {
+        let captured = retry_clipboard_snapshot_read_with_delays(&zero_delays, |_| {
             early_attempts += 1;
             if early_attempts == 2 {
                 ClipboardReadAttempt::Captured {
@@ -10002,7 +10056,7 @@ mod tests {
         assert!(superseded.outcome.should_log(&mut throttle, now));
 
         let mut backoff = None;
-        for _ in 0..(REQUIRED_FORMAT_FAILURE_LIMIT as usize - 1) {
+        for failures in 1..REQUIRED_FORMAT_FAILURE_LIMIT {
             let scheduled = resolve_clipboard_exhaustion(
                 backoff,
                 Some(11),
@@ -10014,7 +10068,13 @@ mod tests {
                 scheduled.outcome,
                 ClipboardExhaustionOutcome::RetryScheduled
             );
-            assert!(scheduled.next_backoff.is_some());
+            let next = scheduled.next_backoff.as_ref().unwrap();
+            assert_eq!(
+                next.file_fallback_sequence(Some(11)),
+                (failures + 1 == REQUIRED_FORMAT_FAILURE_LIMIT).then_some(11)
+            );
+            assert_eq!(next.file_fallback_sequence(Some(12)), None);
+            assert_eq!(next.file_fallback_sequence(None), None);
             assert!(scheduled.retired_sequence.is_none());
             assert!(!scheduled.record_retry_exhausted);
             assert!(!scheduled.outcome.should_log(&mut throttle, now));
@@ -10194,7 +10254,7 @@ mod tests {
             .split_once("fn activate_quick_panel_from_foreground(")
             .expect("activate_quick_panel_from_foreground source")
             .1
-            .split_once("fn show_main_window(")
+            .split_once("fn show_quick_panel(")
             .expect("activate_quick_panel_from_foreground end")
             .0;
         assert!(activate.contains("nudge_clipboard_monitor();"));

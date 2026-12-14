@@ -15,7 +15,9 @@ npm run licenses:rust
 | [adler2](https://github.com/oyvindln/adler2) | 2.0.1 | `0BSD OR MIT OR Apache-2.0` |
 | [aho-corasick](https://github.com/BurntSushi/aho-corasick) | 1.1.4 | `Unlicense OR MIT` |
 | [alloc-no-stdlib](https://github.com/dropbox/rust-alloc-no-stdlib) | 2.0.4 | `BSD-3-Clause` |
+| [alloc-no-stdlib](https://github.com/dropbox/rust-alloc-no-stdlib) | 3.0.0 | `BSD-3-Clause` |
 | [alloc-stdlib](https://github.com/dropbox/rust-alloc-no-stdlib) | 0.2.4 | `BSD-3-Clause` |
+| [alloc-stdlib](https://github.com/dropbox/rust-alloc-no-stdlib) | 0.3.0 | `BSD-3-Clause` |
 | [allocator-api2](https://github.com/zakarumych/allocator-api2) | 0.2.21 | `MIT OR Apache-2.0` |
 | [anyhow](https://github.com/dtolnay/anyhow) | 1.0.103 | `MIT OR Apache-2.0` |
 | [arboard](https://github.com/1Password/arboard) | 3.6.1 | `MIT OR Apache-2.0` |
@@ -30,7 +32,9 @@ npm run licenses:rust
 | [block-buffer](https://github.com/RustCrypto/utils) | 0.10.4 | `MIT OR Apache-2.0` |
 | [block-buffer](https://github.com/RustCrypto/utils) | 0.12.1 | `MIT OR Apache-2.0` |
 | [brotli](https://github.com/dropbox/rust-brotli) | 8.0.4 | `BSD-3-Clause AND MIT` |
+| [brotli](https://github.com/dropbox/rust-brotli) | 9.1.3 | `BSD-3-Clause AND MIT` |
 | [brotli-decompressor](https://github.com/dropbox/rust-brotli-decompressor) | 5.0.3 | `BSD-3-Clause OR MIT` |
+| [brotli-decompressor](https://github.com/dropbox/rust-brotli-decompressor) | 6.3.2 | `BSD-3-Clause OR MIT` |
 | [bytemuck](https://github.com/Lokathor/bytemuck) | 1.25.1 | `Zlib OR Apache-2.0 OR MIT` |
 | [byteorder](https://github.com/BurntSushi/byteorder) | 1.5.0 | `Unlicense OR MIT` |
 | [byteorder-lite](https://github.com/image-rs/byteorder-lite) | 0.1.0 | `Unlicense OR MIT` |
@@ -38,12 +42,12 @@ npm run licenses:rust
 | [camino](https://github.com/camino-rs/camino) | 1.2.4 | `MIT OR Apache-2.0` |
 | [cargo-platform](https://github.com/rust-lang/cargo) | 0.1.9 | `MIT OR Apache-2.0` |
 | [cargo_metadata](https://github.com/oli-obk/cargo_metadata) | 0.19.2 | `MIT` |
-| [cargo_toml](https://gitlab.com/lib.rs/cargo_toml) | 0.22.3 | `Apache-2.0 OR MIT` |
+| [cargo_toml](https://gitlab.com/lib.rs/cargo_toml) | 1.0.1 | `Apache-2.0 OR MIT` |
 | [cc](https://github.com/rust-lang/cc-rs) | 1.2.67 | `MIT OR Apache-2.0` |
-| [cfb](https://github.com/mdsteele/rust-cfb) | 0.7.3 | `MIT` |
+| [cfb](https://github.com/mdsteele/rust-cfb) | 0.14.0 | `MIT` |
 | [cfg-if](https://github.com/rust-lang/cfg-if) | 1.0.4 | `MIT OR Apache-2.0` |
 | [chrono](https://github.com/chronotope/chrono) | 0.4.45 | `MIT OR Apache-2.0` |
-| [clipboard-win](https://github.com/DoumanAsh/clipboard-win) | 5.4.1 | `BSL-1.0` |
+| [clipboard-win](https://github.com/DoumanAsh/clipboard-win) | 5.4.3 | `BSL-1.0` |
 | [const-oid](https://github.com/RustCrypto/formats) | 0.10.2 | `Apache-2.0 OR MIT` |
 | [cookie](https://github.com/SergioBenitez/cookie-rs) | 0.18.3 | `MIT OR Apache-2.0` |
 | [cpufeatures](https://github.com/RustCrypto/utils) | 0.2.17 | `MIT OR Apache-2.0` |
@@ -53,10 +57,9 @@ npm run licenses:rust
 | [crossbeam-utils](https://github.com/crossbeam-rs/crossbeam) | 0.8.22 | `MIT OR Apache-2.0` |
 | [crypto-common](https://github.com/RustCrypto/traits) | 0.1.7 | `MIT OR Apache-2.0` |
 | [crypto-common](https://github.com/RustCrypto/traits) | 0.2.2 | `MIT OR Apache-2.0` |
-| [cssparser](https://github.com/servo/rust-cssparser) | 0.36.0 | `MPL-2.0` |
-| [cssparser-macros](https://github.com/servo/rust-cssparser) | 0.6.1 | `MPL-2.0` |
-| [ctor](https://github.com/mmastrac/rust-ctor) | 0.8.0 | `Apache-2.0 OR MIT` |
-| [ctor-proc-macro](https://github.com/mmastrac/rust-ctor) | 0.0.7 | `Apache-2.0 OR MIT` |
+| [cssparser](https://github.com/servo/rust-cssparser) | 0.37.0 | `MPL-2.0` |
+| [cssparser-macros](https://github.com/servo/rust-cssparser) | 0.7.1 | `MPL-2.0` |
+| [ctor](https://github.com/mmastrac/linktime) | 1.0.14 | `Apache-2.0 OR MIT` |
 | [darling](https://github.com/TedDriggs/darling) | 0.23.0 | `MIT` |
 | [darling_core](https://github.com/TedDriggs/darling) | 0.23.0 | `MIT` |
 | [darling_macro](https://github.com/TedDriggs/darling) | 0.23.0 | `MIT` |
@@ -66,9 +69,10 @@ npm run licenses:rust
 | [digest](https://github.com/RustCrypto/traits) | 0.10.7 | `MIT OR Apache-2.0` |
 | [digest](https://github.com/RustCrypto/traits) | 0.11.3 | `MIT OR Apache-2.0` |
 | [dirs](https://github.com/soc/dirs-rs) | 6.0.0 | `MIT OR Apache-2.0` |
+| [dirs](https://codeberg.org/dirs/dirs-rs) | 7.0.0 | `MIT OR Apache-2.0` |
 | [dirs-sys](https://github.com/dirs-dev/dirs-sys-rs) | 0.5.0 | `MIT OR Apache-2.0` |
 | [displaydoc](https://github.com/yaahc/displaydoc) | 0.2.6 | `MIT OR Apache-2.0` |
-| [dom_query](https://github.com/niklak/dom_query) | 0.27.0 | `MIT` |
+| [dom_query](https://github.com/niklak/dom_query) | 0.28.0 | `MIT` |
 | [dpi](https://github.com/rust-windowing/winit) | 0.1.2 | `Apache-2.0 AND MIT` |
 | [dtoa](https://github.com/dtolnay/dtoa) | 1.0.11 | `MIT OR Apache-2.0` |
 | [dtoa-short](https://github.com/upsuper/dtoa-short) | 0.3.5 | `MPL-2.0` |
@@ -108,7 +112,7 @@ npm run licenses:rust
 | [hashbrown](https://github.com/rust-lang/hashbrown) | 0.17.1 | `MIT OR Apache-2.0` |
 | [hashlink](https://github.com/djc/hashlink) | 0.12.2 | `MIT OR Apache-2.0` |
 | [heck](https://github.com/withoutboats/heck) | 0.5.0 | `MIT OR Apache-2.0` |
-| [html5ever](https://github.com/servo/html5ever) | 0.38.0 | `MIT OR Apache-2.0` |
+| [html5ever](https://github.com/servo/html5ever) | 0.39.0 | `MIT OR Apache-2.0` |
 | [http](https://github.com/hyperium/http) | 1.4.2 | `MIT OR Apache-2.0` |
 | [http-body](https://github.com/hyperium/http-body) | 1.1.0 | `MIT` |
 | [http-body-util](https://github.com/hyperium/http-body) | 0.1.4 | `MIT` |
@@ -131,19 +135,21 @@ npm run licenses:rust
 | [image](https://github.com/image-rs/image) | 0.25.10 | `MIT OR Apache-2.0` |
 | [indexmap](https://github.com/bluss/indexmap) | 1.9.3 | `Apache-2.0 OR MIT` |
 | [indexmap](https://github.com/indexmap-rs/indexmap) | 2.14.0 | `Apache-2.0 OR MIT` |
-| [infer](https://github.com/bojand/infer) | 0.19.0 | `MIT` |
+| [infer](https://github.com/bojand/infer) | 0.22.0 | `MIT` |
 | [ipnet](https://github.com/krisprice/ipnet) | 2.12.0 | `MIT OR Apache-2.0` |
 | [itoa](https://github.com/dtolnay/itoa) | 1.0.18 | `MIT OR Apache-2.0` |
 | [json-patch](https://github.com/idubrov/json-patch) | 3.0.1 | `MIT OR Apache-2.0` |
+| [json-patch](https://github.com/idubrov/json-patch) | 4.2.0 | `MIT OR Apache-2.0` |
 | [jsonptr](https://github.com/chanced/jsonptr) | 0.6.3 | `MIT OR Apache-2.0` |
+| [jsonptr](https://github.com/chanced/jsonptr) | 0.7.1 | `MIT OR Apache-2.0` |
 | [keyboard-types](https://github.com/pyfisch/keyboard-types) | 0.7.0 | `MIT OR Apache-2.0` |
 | [libc](https://github.com/rust-lang/libc) | 0.2.186 | `MIT OR Apache-2.0` |
 | [libsqlite3-sys](https://github.com/rusqlite/rusqlite) | 0.39.1 | `MIT` |
 | [litemap](https://github.com/unicode-org/icu4x) | 0.8.2 | `Unicode-3.0` |
 | [lock_api](https://github.com/Amanieu/parking_lot) | 0.4.14 | `MIT OR Apache-2.0` |
-| [log](https://github.com/rust-lang/log) | 0.4.33 | `MIT OR Apache-2.0` |
+| [log](https://github.com/rust-lang/log) | 0.4.35 | `MIT OR Apache-2.0` |
 | [lru](https://github.com/jeromefroe/lru-rs.git) | 0.16.4 | `MIT` |
-| [markup5ever](https://github.com/servo/html5ever) | 0.38.0 | `MIT OR Apache-2.0` |
+| [markup5ever](https://github.com/servo/html5ever) | 0.39.0 | `MIT OR Apache-2.0` |
 | [memchr](https://github.com/BurntSushi/memchr) | 2.8.3 | `Unlicense OR MIT` |
 | [mime](https://github.com/hyperium/mime) | 0.3.17 | `MIT OR Apache-2.0` |
 | [miniz_oxide](https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide) | 0.8.9 | `MIT OR Zlib OR Apache-2.0` |
@@ -163,7 +169,7 @@ npm run licenses:rust
 | [phf_generator](https://github.com/rust-phf/rust-phf) | 0.13.1 | `MIT` |
 | [phf_macros](https://github.com/rust-phf/rust-phf) | 0.13.1 | `MIT` |
 | [phf_shared](https://github.com/rust-phf/rust-phf) | 0.13.1 | `MIT` |
-| [pin-project-lite](https://github.com/taiki-e/pin-project-lite) | 0.2.17 | `Apache-2.0 OR MIT` |
+| [pin-project-lite](https://github.com/taiki-e/pin-project-lite) | 0.2.19 | `Apache-2.0 OR MIT` |
 | [pkg-config](https://github.com/rust-lang/pkg-config-rs) | 0.3.33 | `MIT OR Apache-2.0` |
 | [plist](https://github.com/ebarnard/rust-plist/) | 1.10.0 | `MIT` |
 | [png](https://github.com/image-rs/image-png) | 0.17.16 | `MIT OR Apache-2.0` |
@@ -193,14 +199,14 @@ npm run licenses:rust
 | [schemars](https://github.com/GREsau/schemars) | 0.8.22 | `MIT` |
 | [schemars_derive](https://github.com/GREsau/schemars) | 0.8.22 | `MIT` |
 | [scopeguard](https://github.com/bluss/scopeguard) | 1.2.0 | `MIT OR Apache-2.0` |
-| [selectors](https://github.com/servo/stylo) | 0.36.1 | `MPL-2.0` |
+| [selectors](https://github.com/servo/stylo) | 0.38.0 | `MPL-2.0` |
 | [semver](https://github.com/dtolnay/semver) | 1.0.28 | `MIT OR Apache-2.0` |
 | [serde](https://github.com/serde-rs/serde) | 1.0.228 | `MIT OR Apache-2.0` |
 | [serde-untagged](https://github.com/dtolnay/serde-untagged) | 0.1.9 | `MIT OR Apache-2.0` |
 | [serde_core](https://github.com/serde-rs/serde) | 1.0.228 | `MIT OR Apache-2.0` |
 | [serde_derive](https://github.com/serde-rs/serde) | 1.0.228 | `MIT OR Apache-2.0` |
 | [serde_derive_internals](https://github.com/serde-rs/serde) | 0.29.1 | `MIT OR Apache-2.0` |
-| [serde_json](https://github.com/serde-rs/json) | 1.0.150 | `MIT OR Apache-2.0` |
+| [serde_json](https://github.com/serde-rs/json) | 1.0.157 | `MIT OR Apache-2.0` |
 | [serde_repr](https://github.com/dtolnay/serde-repr) | 0.1.20 | `MIT OR Apache-2.0` |
 | [serde_spanned](https://github.com/toml-rs/toml) | 1.1.1 | `MIT OR Apache-2.0` |
 | [serde_urlencoded](https://github.com/nox/serde_urlencoded) | 0.7.1 | `MIT OR Apache-2.0` |
@@ -219,6 +225,7 @@ npm run licenses:rust
 | [socket2](https://github.com/rust-lang/socket2) | 0.6.5 | `MIT OR Apache-2.0` |
 | [softbuffer](https://github.com/rust-windowing/softbuffer) | 0.4.8 | `MIT OR Apache-2.0` |
 | [stable_deref_trait](https://github.com/storyyeller/stable_deref_trait) | 1.2.1 | `MIT OR Apache-2.0` |
+| [static_vcruntime](https://github.com/ChrisDenton/static_vcruntime) | 3.0.0 | `MIT OR Apache-2.0 OR Zlib` |
 | [string_cache](https://github.com/servo/string-cache) | 0.9.0 | `MIT OR Apache-2.0` |
 | [string_cache_codegen](https://github.com/servo/string-cache) | 0.6.1 | `MIT OR Apache-2.0` |
 | [strsim](https://github.com/rapidfuzz/strsim-rs) | 0.11.1 | `MIT` |
@@ -229,7 +236,7 @@ npm run licenses:rust
 | [synstructure](https://github.com/mystor/synstructure) | 0.13.2 | `MIT` |
 | [tao](https://github.com/tauri-apps/tao) | 0.35.3 | `Apache-2.0` |
 | [tauri](https://github.com/tauri-apps/tauri) | 2.11.5 | `Apache-2.0 OR MIT` |
-| [tauri-build](https://github.com/tauri-apps/tauri) | 2.6.3 | `Apache-2.0 OR MIT` |
+| [tauri-build](https://github.com/tauri-apps/tauri) | 2.7.4 | `Apache-2.0 OR MIT` |
 | [tauri-codegen](https://github.com/tauri-apps/tauri) | 2.6.3 | `Apache-2.0 OR MIT` |
 | [tauri-macros](https://github.com/tauri-apps/tauri) | 2.6.3 | `Apache-2.0 OR MIT` |
 | [tauri-plugin](https://github.com/tauri-apps/tauri) | 2.6.3 | `Apache-2.0 OR MIT` |
@@ -239,7 +246,7 @@ npm run licenses:rust
 | [tauri-plugin-single-instance](https://github.com/tauri-apps/plugins-workspace) | 2.4.3 | `Apache-2.0 OR MIT` |
 | [tauri-runtime](https://github.com/tauri-apps/tauri) | 2.11.3 | `Apache-2.0 OR MIT` |
 | [tauri-runtime-wry](https://github.com/tauri-apps/tauri) | 2.11.4 | `Apache-2.0 OR MIT` |
-| [tauri-utils](https://github.com/tauri-apps/tauri) | 2.9.3 | `Apache-2.0 OR MIT` |
+| [tauri-utils](https://github.com/tauri-apps/tauri) | 2.10.4 | `Apache-2.0 OR MIT` |
 | [tauri-winres](https://github.com/tauri-apps/winres) | 0.3.6 | `MIT` |
 | [tendril](https://github.com/servo/html5ever) | 0.5.1 | `MIT OR Apache-2.0` |
 | [thiserror](https://github.com/dtolnay/thiserror) | 1.0.69 | `MIT OR Apache-2.0` |
@@ -252,12 +259,10 @@ npm run licenses:rust
 | [tinystr](https://github.com/unicode-org/icu4x) | 0.8.3 | `Unicode-3.0` |
 | [tinyvec](https://github.com/Lokathor/tinyvec) | 1.12.0 | `Zlib OR Apache-2.0 OR MIT` |
 | [tinyvec_macros](https://github.com/Soveu/tinyvec_macros) | 0.1.1 | `MIT OR Apache-2.0 OR Zlib` |
-| [tokio](https://github.com/tokio-rs/tokio) | 1.53.0 | `MIT` |
+| [tokio](https://github.com/tokio-rs/tokio) | 1.53.4 | `MIT` |
 | [tokio-rustls](https://github.com/rustls/tokio-rustls) | 0.26.4 | `MIT OR Apache-2.0` |
 | [tokio-util](https://github.com/tokio-rs/tokio) | 0.7.18 | `MIT` |
-| [toml](https://github.com/toml-rs/toml) | 0.9.12+spec-1.1.0 | `MIT OR Apache-2.0` |
 | [toml](https://github.com/toml-rs/toml) | 1.1.3+spec-1.1.0 | `MIT OR Apache-2.0` |
-| [toml_datetime](https://github.com/toml-rs/toml) | 0.7.5+spec-1.1.0 | `MIT OR Apache-2.0` |
 | [toml_datetime](https://github.com/toml-rs/toml) | 1.1.1+spec-1.1.0 | `MIT OR Apache-2.0` |
 | [toml_parser](https://github.com/toml-rs/toml) | 1.1.2+spec-1.1.0 | `MIT OR Apache-2.0` |
 | [toml_writer](https://github.com/toml-rs/toml) | 1.1.2+spec-1.1.0 | `MIT OR Apache-2.0` |
@@ -272,17 +277,12 @@ npm run licenses:rust
 | [try-lock](https://github.com/seanmonstar/try-lock) | 0.2.5 | `MIT` |
 | [typeid](https://github.com/dtolnay/typeid) | 1.0.3 | `MIT OR Apache-2.0` |
 | [typenum](https://github.com/paholg/typenum) | 1.20.1 | `MIT OR Apache-2.0` |
-| [unic-char-property](https://github.com/open-i18n/rust-unic/) | 0.9.0 | `MIT OR Apache-2.0` |
-| [unic-char-range](https://github.com/open-i18n/rust-unic/) | 0.9.0 | `MIT OR Apache-2.0` |
-| [unic-common](https://github.com/open-i18n/rust-unic/) | 0.9.0 | `MIT OR Apache-2.0` |
-| [unic-ucd-ident](https://github.com/open-i18n/rust-unic/) | 0.9.0 | `MIT OR Apache-2.0` |
-| [unic-ucd-version](https://github.com/open-i18n/rust-unic/) | 0.9.0 | `MIT OR Apache-2.0` |
 | [unicode-ident](https://github.com/dtolnay/unicode-ident) | 1.0.24 | `(MIT OR Apache-2.0) AND Unicode-3.0` |
-| [unicode-normalization](https://github.com/unicode-rs/unicode-normalization) | 0.1.24 | `MIT OR Apache-2.0` |
+| [unicode-normalization](https://github.com/unicode-rs/unicode-normalization) | 0.1.26 | `(MIT OR Apache-2.0) AND Unicode-3.0` |
 | [unicode-segmentation](https://github.com/unicode-rs/unicode-segmentation) | 1.13.3 | `MIT OR Apache-2.0` |
 | [untrusted](https://github.com/briansmith/untrusted) | 0.9.0 | `ISC` |
 | [url](https://github.com/servo/rust-url) | 2.5.9 | `MIT OR Apache-2.0` |
-| [urlpattern](https://github.com/denoland/rust-urlpattern) | 0.3.0 | `MIT` |
+| [urlpattern](https://github.com/denoland/rust-urlpattern) | 0.6.0 | `MIT` |
 | [utf8_iter](https://github.com/hsivonen/utf8_iter) | 1.0.4 | `Apache-2.0 OR MIT` |
 | [uuid](https://github.com/uuid-rs/uuid) | 1.24.0 | `Apache-2.0 OR MIT` |
 | [vcpkg](https://github.com/mcgoo/vcpkg-rs) | 0.2.15 | `MIT OR Apache-2.0` |
@@ -291,6 +291,7 @@ npm run licenses:rust
 | [vswhom-sys](https://github.com/nabijaczleweli/vswhom-sys.rs) | 0.1.3 | `MIT` |
 | [walkdir](https://github.com/BurntSushi/walkdir) | 2.5.0 | `Unlicense OR MIT` |
 | [want](https://github.com/seanmonstar/want) | 0.3.1 | `MIT` |
+| [web-time](https://github.com/daxpedda/web-time) | 1.1.0 | `MIT OR Apache-2.0` |
 | [web_atoms](https://github.com/servo/html5ever) | 0.2.5 | `MIT OR Apache-2.0` |
 | [webpki-roots](https://github.com/rustls/webpki-roots) | 1.0.10 | `CDLA-Permissive-2.0` |
 | [webview2-com](https://github.com/wravery/webview2-rs) | 0.38.2 | `MIT` |
@@ -310,6 +311,7 @@ npm run licenses:rust
 | [windows-numerics](https://github.com/microsoft/windows-rs) | 0.2.0 | `MIT OR Apache-2.0` |
 | [windows-result](https://github.com/microsoft/windows-rs) | 0.3.4 | `MIT OR Apache-2.0` |
 | [windows-strings](https://github.com/microsoft/windows-rs) | 0.4.2 | `MIT OR Apache-2.0` |
+| [windows-sys](https://github.com/microsoft/windows-rs) | 0.52.0 | `MIT OR Apache-2.0` |
 | [windows-sys](https://github.com/microsoft/windows-rs) | 0.59.0 | `MIT OR Apache-2.0` |
 | [windows-sys](https://github.com/microsoft/windows-rs) | 0.60.2 | `MIT OR Apache-2.0` |
 | [windows-sys](https://github.com/microsoft/windows-rs) | 0.61.2 | `MIT OR Apache-2.0` |
@@ -319,7 +321,6 @@ npm run licenses:rust
 | [windows-version](https://github.com/microsoft/windows-rs) | 0.1.7 | `MIT OR Apache-2.0` |
 | [windows_x86_64_msvc](https://github.com/microsoft/windows-rs) | 0.52.6 | `MIT OR Apache-2.0` |
 | [windows_x86_64_msvc](https://github.com/microsoft/windows-rs) | 0.53.1 | `MIT OR Apache-2.0` |
-| [winnow](https://github.com/winnow-rs/winnow) | 0.7.15 | `MIT` |
 | [winnow](https://github.com/winnow-rs/winnow) | 1.0.4 | `MIT` |
 | [winreg](https://github.com/gentoo90/winreg-rs) | 0.10.1 | `MIT` |
 | [winreg](https://github.com/gentoo90/winreg-rs) | 0.55.0 | `MIT` |
@@ -994,7 +995,7 @@ OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 </details>
 
 <details>
-<summary>Apache License 2.0（windows-collections 0.2.0、windows-core 0.61.2、windows-future 0.2.1、windows-implement 0.60.2、windows-interface 0.59.3、windows-link 0.1.3、windows-link 0.2.1、windows-numerics 0.2.0、windows-result 0.3.4、windows-strings 0.4.2、windows-sys 0.59.0、windows-sys 0.60.2、windows-sys 0.61.2、windows-targets 0.52.6、windows-targets 0.53.5、windows-threading 0.1.0、windows-version 0.1.7、windows 0.61.3、windows_x86_64_msvc 0.52.6、windows_x86_64_msvc 0.53.1）</summary>
+<summary>Apache License 2.0（windows-collections 0.2.0、windows-core 0.61.2、windows-future 0.2.1、windows-implement 0.60.2、windows-interface 0.59.3、windows-link 0.1.3、windows-link 0.2.1、windows-numerics 0.2.0、windows-result 0.3.4、windows-strings 0.4.2、windows-sys 0.52.0、windows-sys 0.59.0、windows-sys 0.60.2、windows-sys 0.61.2、windows-targets 0.52.6、windows-targets 0.53.5、windows-threading 0.1.0、windows-version 0.1.7、windows 0.61.3、windows_x86_64_msvc 0.52.6、windows_x86_64_msvc 0.53.1）</summary>
 
 <pre>
                                  Apache License
@@ -1409,6 +1410,216 @@ OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
    See the License for the specific language governing permissions and
    limitations under the License.
 
+
+</pre>
+
+</details>
+
+<details>
+<summary>Apache License 2.0（web-time 1.1.0）</summary>
+
+<pre>
+                                 Apache License
+                           Version 2.0, January 2004
+                        http://www.apache.org/licenses/
+
+   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+
+   1. Definitions.
+
+      &quot;License&quot; shall mean the terms and conditions for use, reproduction,
+      and distribution as defined by Sections 1 through 9 of this document.
+
+      &quot;Licensor&quot; shall mean the copyright owner or entity authorized by
+      the copyright owner that is granting the License.
+
+      &quot;Legal Entity&quot; shall mean the union of the acting entity and all
+      other entities that control, are controlled by, or are under common
+      control with that entity. For the purposes of this definition,
+      &quot;control&quot; means (i) the power, direct or indirect, to cause the
+      direction or management of such entity, whether by contract or
+      otherwise, or (ii) ownership of fifty percent (50%) or more of the
+      outstanding shares, or (iii) beneficial ownership of such entity.
+
+      &quot;You&quot; (or &quot;Your&quot;) shall mean an individual or Legal Entity
+      exercising permissions granted by this License.
+
+      &quot;Source&quot; form shall mean the preferred form for making modifications,
+      including but not limited to software source code, documentation
+      source, and configuration files.
+
+      &quot;Object&quot; form shall mean any form resulting from mechanical
+      transformation or translation of a Source form, including but
+      not limited to compiled object code, generated documentation,
+      and conversions to other media types.
+
+      &quot;Work&quot; shall mean the work of authorship, whether in Source or
+      Object form, made available under the License, as indicated by a
+      copyright notice that is included in or attached to the work
+      (an example is provided in the Appendix below).
+
+      &quot;Derivative Works&quot; shall mean any work, whether in Source or Object
+      form, that is based on (or derived from) the Work and for which the
+      editorial revisions, annotations, elaborations, or other modifications
+      represent, as a whole, an original work of authorship. For the purposes
+      of this License, Derivative Works shall not include works that remain
+      separable from, or merely link (or bind by name) to the interfaces of,
+      the Work and Derivative Works thereof.
+
+      &quot;Contribution&quot; shall mean any work of authorship, including
+      the original version of the Work and any modifications or additions
+      to that Work or Derivative Works thereof, that is intentionally
+      submitted to Licensor for inclusion in the Work by the copyright owner
+      or by an individual or Legal Entity authorized to submit on behalf of
+      the copyright owner. For the purposes of this definition, &quot;submitted&quot;
+      means any form of electronic, verbal, or written communication sent
+      to the Licensor or its representatives, including but not limited to
+      communication on electronic mailing lists, source code control systems,
+      and issue tracking systems that are managed by, or on behalf of, the
+      Licensor for the purpose of discussing and improving the Work, but
+      excluding communication that is conspicuously marked or otherwise
+      designated in writing by the copyright owner as &quot;Not a Contribution.&quot;
+
+      &quot;Contributor&quot; shall mean Licensor and any individual or Legal Entity
+      on behalf of whom a Contribution has been received by Licensor and
+      subsequently incorporated within the Work.
+
+   2. Grant of Copyright License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      copyright license to reproduce, prepare Derivative Works of,
+      publicly display, publicly perform, sublicense, and distribute the
+      Work and such Derivative Works in Source or Object form.
+
+   3. Grant of Patent License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      (except as stated in this section) patent license to make, have made,
+      use, offer to sell, sell, import, and otherwise transfer the Work,
+      where such license applies only to those patent claims licensable
+      by such Contributor that are necessarily infringed by their
+      Contribution(s) alone or by combination of their Contribution(s)
+      with the Work to which such Contribution(s) was submitted. If You
+      institute patent litigation against any entity (including a
+      cross-claim or counterclaim in a lawsuit) alleging that the Work
+      or a Contribution incorporated within the Work constitutes direct
+      or contributory patent infringement, then any patent licenses
+      granted to You under this License for that Work shall terminate
+      as of the date such litigation is filed.
+
+   4. Redistribution. You may reproduce and distribute copies of the
+      Work or Derivative Works thereof in any medium, with or without
+      modifications, and in Source or Object form, provided that You
+      meet the following conditions:
+
+      (a) You must give any other recipients of the Work or
+          Derivative Works a copy of this License; and
+
+      (b) You must cause any modified files to carry prominent notices
+          stating that You changed the files; and
+
+      (c) You must retain, in the Source form of any Derivative Works
+          that You distribute, all copyright, patent, trademark, and
+          attribution notices from the Source form of the Work,
+          excluding those notices that do not pertain to any part of
+          the Derivative Works; and
+
+      (d) If the Work includes a &quot;NOTICE&quot; text file as part of its
+          distribution, then any Derivative Works that You distribute must
+          include a readable copy of the attribution notices contained
+          within such NOTICE file, excluding those notices that do not
+          pertain to any part of the Derivative Works, in at least one
+          of the following places: within a NOTICE text file distributed
+          as part of the Derivative Works; within the Source form or
+          documentation, if provided along with the Derivative Works; or,
+          within a display generated by the Derivative Works, if and
+          wherever such third-party notices normally appear. The contents
+          of the NOTICE file are for informational purposes only and
+          do not modify the License. You may add Your own attribution
+          notices within Derivative Works that You distribute, alongside
+          or as an addendum to the NOTICE text from the Work, provided
+          that such additional attribution notices cannot be construed
+          as modifying the License.
+
+      You may add Your own copyright statement to Your modifications and
+      may provide additional or different license terms and conditions
+      for use, reproduction, or distribution of Your modifications, or
+      for any such Derivative Works as a whole, provided Your use,
+      reproduction, and distribution of the Work otherwise complies with
+      the conditions stated in this License.
+
+   5. Submission of Contributions. Unless You explicitly state otherwise,
+      any Contribution intentionally submitted for inclusion in the Work
+      by You to the Licensor shall be under the terms and conditions of
+      this License, without any additional terms or conditions.
+      Notwithstanding the above, nothing herein shall supersede or modify
+      the terms of any separate license agreement you may have executed
+      with Licensor regarding such Contributions.
+
+   6. Trademarks. This License does not grant permission to use the trade
+      names, trademarks, service marks, or product names of the Licensor,
+      except as required for reasonable and customary use in describing the
+      origin of the Work and reproducing the content of the NOTICE file.
+
+   7. Disclaimer of Warranty. Unless required by applicable law or
+      agreed to in writing, Licensor provides the Work (and each
+      Contributor provides its Contributions) on an &quot;AS IS&quot; BASIS,
+      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+      implied, including, without limitation, any warranties or conditions
+      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
+      PARTICULAR PURPOSE. You are solely responsible for determining the
+      appropriateness of using or redistributing the Work and assume any
+      risks associated with Your exercise of permissions under this License.
+
+   8. Limitation of Liability. In no event and under no legal theory,
+      whether in tort (including negligence), contract, or otherwise,
+      unless required by applicable law (such as deliberate and grossly
+      negligent acts) or agreed to in writing, shall any Contributor be
+      liable to You for damages, including any direct, indirect, special,
+      incidental, or consequential damages of any character arising as a
+      result of this License or out of the use or inability to use the
+      Work (including but not limited to damages for loss of goodwill,
+      work stoppage, computer failure or malfunction, or any and all
+      other commercial damages or losses), even if such Contributor
+      has been advised of the possibility of such damages.
+
+   9. Accepting Warranty or Additional Liability. While redistributing
+      the Work or Derivative Works thereof, You may choose to offer,
+      and charge a fee for, acceptance of support, warranty, indemnity,
+      or other liability obligations and/or rights consistent with this
+      License. However, in accepting such obligations, You may act only
+      on Your own behalf and on Your sole responsibility, not on behalf
+      of any other Contributor, and only if You agree to indemnify,
+      defend, and hold each Contributor harmless for any liability
+      incurred by, or claims asserted against, such Contributor by reason
+      of your accepting any such warranty or additional liability.
+
+   END OF TERMS AND CONDITIONS
+
+   APPENDIX: How to apply the Apache License to your work.
+
+      To apply the Apache License to your work, attach the following
+      boilerplate notice, with the fields enclosed by brackets &quot;[]&quot;
+      replaced with your own identifying information. (Don&#x27;t include
+      the brackets!)  The text should be enclosed in the appropriate
+      comment syntax for the file format. We also recommend that a
+      file or class name and description of purpose be included on the
+      same &quot;printed page&quot; as the copyright notice for easier
+      identification within third-party archives.
+
+   Copyright 2023 dAxpeDDa
+
+   Licensed under the Apache License, Version 2.0 (the &quot;License&quot;);
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an &quot;AS IS&quot; BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
 
 </pre>
 
@@ -2045,7 +2256,7 @@ OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 </details>
 
 <details>
-<summary>Apache License 2.0（json-patch 3.0.1、winapi 0.3.9）</summary>
+<summary>Apache License 2.0（json-patch 3.0.1、json-patch 4.2.0、winapi 0.3.9）</summary>
 
 <pre>
                                  Apache License
@@ -2255,7 +2466,7 @@ OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 </details>
 
 <details>
-<summary>Apache License 2.0（crc32fast 1.5.0、fallible-iterator 0.3.0、fallible-streaming-iterator 0.1.9、serde_spanned 1.1.1、toml 0.9.12+spec-1.1.0、toml 1.1.3+spec-1.1.0、toml_datetime 0.7.5+spec-1.1.0、toml_datetime 1.1.1+spec-1.1.0、toml_parser 1.1.2+spec-1.1.0、toml_writer 1.1.2+spec-1.1.0）</summary>
+<summary>Apache License 2.0（crc32fast 1.5.0、fallible-iterator 0.3.0、fallible-streaming-iterator 0.1.9、serde_spanned 1.1.1、toml 1.1.3+spec-1.1.0、toml_datetime 1.1.1+spec-1.1.0、toml_parser 1.1.2+spec-1.1.0、toml_writer 1.1.2+spec-1.1.0）</summary>
 
 <pre>
                                  Apache License
@@ -2466,7 +2677,7 @@ OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 </details>
 
 <details>
-<summary>Apache License 2.0（jsonptr 0.6.3）</summary>
+<summary>Apache License 2.0（jsonptr 0.6.3、jsonptr 0.7.1）</summary>
 
 <pre>
                                  Apache License
@@ -4566,7 +4777,7 @@ limitations under the License.
 </details>
 
 <details>
-<summary>Apache License 2.0（atomic-waker 1.1.2、autocfg 1.5.1、base64 0.22.1、bitflags 1.3.2、bitflags 2.13.1、camino 1.2.4、cc 1.2.67、cfg-if 1.0.4、crossbeam-channel 0.5.16、crossbeam-utils 0.8.22、displaydoc 0.2.6、equivalent 1.0.2、fastrand 2.4.1、find-msvc-tools 0.1.9、flate2 1.1.9、fnv 1.0.7、form_urlencoded 1.2.3、glob 0.3.3、global-hotkey 0.8.0、hashbrown 0.12.3、hashbrown 0.16.1、hashbrown 0.17.1、heck 0.5.0、html5ever 0.38.0、httparse 1.10.1、hyper-rustls 0.27.9、idna 1.1.0、idna_adapter 1.2.2、indexmap 1.9.3、indexmap 2.14.0、lock_api 0.4.14、log 0.4.33、markup5ever 0.38.0、mime 0.3.17、muda 0.19.3、num-traits 0.2.19、once_cell 1.21.4、parking_lot 0.12.5、parking_lot_core 0.9.12、percent-encoding 2.3.2、pkg-config 0.3.33、png 0.17.16、png 0.18.1、regex-automata 0.4.16、regex-syntax 0.8.11、regex 1.13.1、ring 0.17.14、rustc_version 0.4.1、rustls 0.23.46、scopeguard 1.2.0、serde_with 3.21.0、serde_with_macros 3.21.0、servo_arc 0.4.3、smallvec 1.15.2、socket2 0.6.5、stable_deref_trait 1.2.1、string_cache 0.9.0、string_cache_codegen 0.6.1、tendril 0.5.1、tray-icon 0.24.1、unicode-normalization 0.1.24、unicode-segmentation 1.13.3、url 2.5.9、uuid 1.24.0、version_check 0.9.5、web_atoms 0.2.5、window-vibrancy 0.6.0、wry 0.55.1）</summary>
+<summary>Apache License 2.0（atomic-waker 1.1.2、autocfg 1.5.1、base64 0.22.1、bitflags 1.3.2、bitflags 2.13.1、camino 1.2.4、cc 1.2.67、cfg-if 1.0.4、crossbeam-channel 0.5.16、crossbeam-utils 0.8.22、displaydoc 0.2.6、equivalent 1.0.2、fastrand 2.4.1、find-msvc-tools 0.1.9、flate2 1.1.9、fnv 1.0.7、form_urlencoded 1.2.3、glob 0.3.3、global-hotkey 0.8.0、hashbrown 0.12.3、hashbrown 0.16.1、hashbrown 0.17.1、heck 0.5.0、html5ever 0.39.0、httparse 1.10.1、hyper-rustls 0.27.9、idna 1.1.0、idna_adapter 1.2.2、indexmap 1.9.3、indexmap 2.14.0、lock_api 0.4.14、log 0.4.35、markup5ever 0.39.0、mime 0.3.17、muda 0.19.3、num-traits 0.2.19、once_cell 1.21.4、parking_lot 0.12.5、parking_lot_core 0.9.12、percent-encoding 2.3.2、pkg-config 0.3.33、png 0.17.16、png 0.18.1、regex-automata 0.4.16、regex-syntax 0.8.11、regex 1.13.1、ring 0.17.14、rustc_version 0.4.1、rustls 0.23.46、scopeguard 1.2.0、serde_with 3.21.0、serde_with_macros 3.21.0、servo_arc 0.4.3、smallvec 1.15.2、socket2 0.6.5、stable_deref_trait 1.2.1、string_cache 0.9.0、string_cache_codegen 0.6.1、tendril 0.5.1、tray-icon 0.24.1、unicode-normalization 0.1.26、unicode-segmentation 1.13.3、url 2.5.9、uuid 1.24.0、version_check 0.9.5、web_atoms 0.2.5、window-vibrancy 0.6.0、wry 0.55.1）</summary>
 
 <pre>
                               Apache License
@@ -6455,7 +6666,7 @@ Apache License
 </details>
 
 <details>
-<summary>Apache License 2.0（ctor-proc-macro 0.0.7、ctor 0.8.0）</summary>
+<summary>Apache License 2.0（ctor 1.0.14）</summary>
 
 <pre>
 Apache License
@@ -6665,7 +6876,7 @@ Apache License
 </details>
 
 <details>
-<summary>Apache License 2.0（bytemuck 1.25.1）</summary>
+<summary>Apache License 2.0（bytemuck 1.25.1、static_vcruntime 3.0.0）</summary>
 
 <pre>
 Apache License
@@ -6952,7 +7163,7 @@ APPENDIX: How to apply the Apache License to your work
 </details>
 
 <details>
-<summary>Apache License 2.0（allocator-api2 0.2.21、anyhow 1.0.103、arboard 3.6.1、cargo_toml 0.22.3、dirs-sys 0.5.0、dirs 6.0.0、dtoa 1.0.11、dunce 1.0.5、dyn-clone 1.0.20、erased-serde 0.4.10、fdeflate 0.3.7、ident_case 1.0.1、image 0.25.10、itoa 1.0.18、libc 0.2.186、miniz_oxide 0.8.9、num-conv 0.2.2、pin-project-lite 0.2.17、proc-macro2 1.0.106、quote 1.0.46、raw-window-handle 0.6.2、rustc-hash 2.1.3、ryu 1.0.23、semver 1.0.28、serde-untagged 0.1.9、serde 1.0.228、serde_core 1.0.228、serde_derive 1.0.228、serde_derive_internals 0.29.1、serde_json 1.0.150、serde_repr 0.1.20、serde_urlencoded 0.7.1、shlex 2.0.1、siphasher 1.0.3、syn 2.0.119、syn 3.0.10、sync_wrapper 1.0.2、tauri-build 2.6.3、tauri-codegen 2.6.3、tauri-macros 2.6.3、tauri-plugin-autostart 2.5.1、tauri-plugin-global-shortcut 2.3.2、tauri-plugin-log 2.9.0、tauri-plugin-single-instance 2.4.3、tauri-plugin 2.6.3、tauri-runtime-wry 2.11.4、tauri-runtime 2.11.3、tauri-utils 2.9.3、tauri 2.11.5、thiserror-impl 1.0.69、thiserror-impl 2.0.21、thiserror 1.0.69、thiserror 2.0.21、time-core 0.1.9、time-macros 0.2.31、time 0.3.53、typeid 1.0.3、unic-char-property 0.9.0、unic-char-range 0.9.0、unic-common 0.9.0、unic-ucd-ident 0.9.0、unic-ucd-version 0.9.0、unicode-ident 1.0.24）</summary>
+<summary>Apache License 2.0（allocator-api2 0.2.21、anyhow 1.0.103、arboard 3.6.1、cargo_toml 1.0.1、dirs-sys 0.5.0、dirs 6.0.0、dirs 7.0.0、dtoa 1.0.11、dunce 1.0.5、dyn-clone 1.0.20、erased-serde 0.4.10、fdeflate 0.3.7、ident_case 1.0.1、image 0.25.10、itoa 1.0.18、libc 0.2.186、miniz_oxide 0.8.9、num-conv 0.2.2、pin-project-lite 0.2.19、proc-macro2 1.0.106、quote 1.0.46、raw-window-handle 0.6.2、rustc-hash 2.1.3、ryu 1.0.23、semver 1.0.28、serde-untagged 0.1.9、serde 1.0.228、serde_core 1.0.228、serde_derive 1.0.228、serde_derive_internals 0.29.1、serde_json 1.0.157、serde_repr 0.1.20、serde_urlencoded 0.7.1、shlex 2.0.1、siphasher 1.0.3、syn 2.0.119、syn 3.0.10、sync_wrapper 1.0.2、tauri-build 2.7.4、tauri-codegen 2.6.3、tauri-macros 2.6.3、tauri-plugin-autostart 2.5.1、tauri-plugin-global-shortcut 2.3.2、tauri-plugin-log 2.9.0、tauri-plugin-single-instance 2.4.3、tauri-plugin 2.6.3、tauri-runtime-wry 2.11.4、tauri-runtime 2.11.3、tauri-utils 2.10.4、tauri 2.11.5、thiserror-impl 1.0.69、thiserror-impl 2.0.21、thiserror 1.0.69、thiserror 2.0.21、time-core 0.1.9、time-macros 0.2.31、time 0.3.53、typeid 1.0.3、unicode-ident 1.0.24）</summary>
 
 <pre>
 Apache License
@@ -7283,7 +7494,7 @@ limitations under the License.
 </details>
 
 <details>
-<summary>BSD 3-Clause &quot;New&quot; or &quot;Revised&quot; License（alloc-no-stdlib 2.0.4、brotli-decompressor 5.0.3、brotli 8.0.4）</summary>
+<summary>BSD 3-Clause &quot;New&quot; or &quot;Revised&quot; License（alloc-no-stdlib 2.0.4、alloc-no-stdlib 3.0.0、brotli-decompressor 5.0.3、brotli-decompressor 6.3.2、brotli 8.0.4、brotli 9.1.3）</summary>
 
 <pre>
 Copyright (c) 2016 Dropbox, Inc.
@@ -7342,7 +7553,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 </details>
 
 <details>
-<summary>BSD 3-Clause &quot;New&quot; or &quot;Revised&quot; License（alloc-stdlib 0.2.4）</summary>
+<summary>BSD 3-Clause &quot;New&quot; or &quot;Revised&quot; License（alloc-stdlib 0.2.4、alloc-stdlib 0.3.0）</summary>
 
 <pre>
 Copyright (c) &lt;year&gt; &lt;owner&gt;.
@@ -7394,7 +7605,7 @@ DEALINGS IN THE SOFTWARE.
 </details>
 
 <details>
-<summary>Boost Software License 1.0（clipboard-win 5.4.1）</summary>
+<summary>Boost Software License 1.0（clipboard-win 5.4.3）</summary>
 
 <pre>
 Boost Software License - Version 1.0 - August 17th, 2003
@@ -7580,7 +7791,7 @@ PERFORMANCE OF THIS SOFTWARE.
 </details>
 
 <details>
-<summary>MIT License（brotli 8.0.4）</summary>
+<summary>MIT License（brotli 8.0.4、brotli 9.1.3）</summary>
 
 <pre>
 Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors.
@@ -8163,7 +8374,7 @@ SOFTWARE.
 </details>
 
 <details>
-<summary>MIT License（cfb 0.7.3）</summary>
+<summary>MIT License（cfb 0.14.0）</summary>
 
 <pre>
 MIT License
@@ -8253,7 +8464,7 @@ SOFTWARE.
 </details>
 
 <details>
-<summary>MIT License（infer 0.19.0）</summary>
+<summary>MIT License（infer 0.22.0）</summary>
 
 <pre>
 MIT License
@@ -8313,7 +8524,7 @@ SOFTWARE.
 </details>
 
 <details>
-<summary>MIT License（urlpattern 0.3.0）</summary>
+<summary>MIT License（urlpattern 0.6.0）</summary>
 
 <pre>
 MIT License
@@ -8373,7 +8584,7 @@ SOFTWARE.
 </details>
 
 <details>
-<summary>MIT License（dom_query 0.27.0）</summary>
+<summary>MIT License（dom_query 0.28.0）</summary>
 
 <pre>
 MIT License
@@ -8435,7 +8646,7 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 </details>
 
 <details>
-<summary>MIT License（tokio-util 0.7.18、tokio 1.53.0）</summary>
+<summary>MIT License（tokio-util 0.7.18、tokio 1.53.4）</summary>
 
 <pre>
 MIT License
@@ -8527,7 +8738,7 @@ DEALINGS IN THE SOFTWARE.
 </details>
 
 <details>
-<summary>MIT License（winnow 0.7.15、winnow 1.0.4）</summary>
+<summary>MIT License（winnow 1.0.4）</summary>
 
 <pre>
 Permission is hereby granted, free of charge, to any person obtaining
@@ -9246,7 +9457,7 @@ Exhibit B - &quot;Incompatible With Secondary Licenses&quot; Notice
 </details>
 
 <details>
-<summary>Mozilla Public License 2.0（cssparser-macros 0.6.1、cssparser 0.36.0）</summary>
+<summary>Mozilla Public License 2.0（cssparser-macros 0.7.1、cssparser 0.37.0）</summary>
 
 <pre>
 Mozilla Public License Version 2.0
@@ -9628,7 +9839,7 @@ Exhibit B - &quot;Incompatible With Secondary Licenses&quot; Notice
 </details>
 
 <details>
-<summary>Mozilla Public License 2.0（option-ext 0.2.0、selectors 0.36.1）</summary>
+<summary>Mozilla Public License 2.0（option-ext 0.2.0、selectors 0.38.0）</summary>
 
 <pre>
 Mozilla Public License Version 2.0
@@ -10010,7 +10221,7 @@ Exhibit B - &quot;Incompatible With Secondary Licenses&quot; Notice
 </details>
 
 <details>
-<summary>Unicode License v3（unicode-ident 1.0.24）</summary>
+<summary>Unicode License v3（unicode-ident 1.0.24、unicode-normalization 0.1.26）</summary>
 
 <pre>
 UNICODE LICENSE V3

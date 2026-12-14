@@ -12,6 +12,7 @@
   --surface: rgba(251, 252, 254, 0.94);
   --surface-solid: rgba(251, 252, 254, 0.97);
   --surface-raised: rgba(255, 255, 255, 0.84);
+  --surface-popover: #ffffff;
   --surface-soft: rgba(241, 244, 248, 0.82);
   --surface-hover: rgba(237, 242, 248, 0.88);
   --surface-selected: #e8eefb;
@@ -59,6 +60,7 @@
   --surface: rgba(24, 29, 38, 0.9);
   --surface-solid: rgba(24, 29, 38, 0.94);
   --surface-raised: rgba(36, 43, 56, 0.9);
+  --surface-popover: #242b38;
   --surface-soft: rgba(21, 26, 35, 0.84);
   --surface-hover: rgba(43, 52, 67, 0.92);
   --surface-selected: #283554;
@@ -598,7 +600,7 @@ button:disabled {
   padding: 5px;
   border: 1px solid var(--border-strong);
   border-radius: 10px;
-  background: var(--surface-raised);
+  background: var(--surface-popover);
   box-shadow: var(--panel-shadow);
 }
 
@@ -713,9 +715,12 @@ button:disabled {
   border: 1px solid var(--border-strong);
   border-radius: 10px;
   color: var(--text-soft);
-  background: var(--surface-raised);
+  background: var(--surface-popover);
   box-shadow: var(--panel-shadow);
-  font-size: 10px;
+  font-size: 11px;
+  max-height: calc(100vh - 128px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .quick-search-help strong {

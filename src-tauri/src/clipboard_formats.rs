@@ -263,8 +263,9 @@ fn push_omitted(package: &mut FormatPackage, format: ClipboardFormatKind) {
     }
 }
 
-pub(crate) fn capture_package_from(
+fn capture_package(
     reader: &impl ClipboardFormatReader,
+    allow_file_fallback: bool,
 ) -> Result<FormatPackage, RequiredFormatFailure> {
     let mut package = FormatPackage::default();
     let plain_retryable = match reader.probe_plain_text() {
@@ -294,34 +295,53 @@ pub(crate) fn capture_package_from(
         },
     };
 
-    if plain_retryable {
-        // 纯文本读取待重试时优先检查文件格式；无文件格式时直接短路，跳过无效 HTML/RTF/图片/对象探测。
-        match reader.probe_files() {
-            ClipboardFormatProbe::Absent | ClipboardFormatProbe::Present(0) => {
-                return Err(RequiredFormatFailure::Text);
-            }
-            ClipboardFormatProbe::Failed => return Err(RequiredFormatFailure::Files),
-            ClipboardFormatProbe::Present(count) if count > MAX_FILES => {
-                return Err(RequiredFormatFailure::Text);
-            }
-            ClipboardFormatProbe::Present(count) => match reader.read_files() {
-                Ok(Some(paths)) if paths.len() == count && paths.len() <= MAX_FILES => {
-                    let paths = paths.into_iter().map(PathBuf::from).collect::<Vec<_>>();
-                    package.files = paths.iter().map(CapturedFile::missing).collect();
-                }
-                Ok(_) | Err(()) => return Err(RequiredFormatFailure::Files),
-            },
+    // 文件优先，成功后无需再请求可能触发延迟渲染的 HTML / RTF。
+    let file_failure = match reader.probe_files() {
+        ClipboardFormatProbe::Absent | ClipboardFormatProbe::Present(0) => false,
+        ClipboardFormatProbe::Failed => true,
+        ClipboardFormatProbe::Present(count) if count > MAX_FILES => {
+            push_omitted(&mut package, ClipboardFormatKind::Files);
+            false
         }
-        match reader.probe_image() {
-            ClipboardFormatProbe::Absent
-            | ClipboardFormatProbe::Present(0..=MAX_CLIPBOARD_IMAGE_SOURCE_BYTES) => {}
-            ClipboardFormatProbe::Failed | ClipboardFormatProbe::Present(_) => {
-                push_omitted(&mut package, ClipboardFormatKind::Image)
+        ClipboardFormatProbe::Present(count) => match reader.read_files() {
+            Ok(Some(paths)) if paths.len() == count => {
+                package.files = paths.iter().map(CapturedFile::missing).collect();
+                package.plain_text = None;
+                false
             }
+            Ok(_) | Err(()) => true,
+        },
+    };
+    if file_failure && !allow_file_fallback {
+        return Err(RequiredFormatFailure::Files);
+    }
+    if plain_retryable && package.files.is_empty() && !file_failure {
+        return Err(RequiredFormatFailure::Text);
+    }
+
+    let image = reader.probe_image();
+    if file_failure {
+        // 仅在同一序号的最后一次捕获尝试保留可用表示，绝不保存不完整的文件列表。
+        if package.plain_text.is_none()
+            && !matches!(
+                image,
+                ClipboardFormatProbe::Present(1..=MAX_CLIPBOARD_IMAGE_SOURCE_BYTES)
+            )
+        {
+            return Err(RequiredFormatFailure::Files);
         }
-        if !matches!(reader.probe_objects(), ClipboardFormatProbe::Absent) {
-            push_omitted(&mut package, ClipboardFormatKind::Object);
-        }
+        push_omitted(&mut package, ClipboardFormatKind::Files);
+    }
+    match image {
+        ClipboardFormatProbe::Absent
+        | ClipboardFormatProbe::Present(0..=MAX_CLIPBOARD_IMAGE_SOURCE_BYTES) => {}
+        _ => push_omitted(&mut package, ClipboardFormatKind::Image),
+    }
+    if !matches!(reader.probe_objects(), ClipboardFormatProbe::Absent) {
+        // OLE 对象不持久化，仅保留同一剪贴板对象可安全读取的标准表示。
+        push_omitted(&mut package, ClipboardFormatKind::Object);
+    }
+    if !package.files.is_empty() || plain_retryable {
         return Ok(package);
     }
 
@@ -351,46 +371,13 @@ pub(crate) fn capture_package_from(
         },
     }
 
-    match reader.probe_image() {
-        ClipboardFormatProbe::Absent
-        | ClipboardFormatProbe::Present(0..=MAX_CLIPBOARD_IMAGE_SOURCE_BYTES) => {}
-        ClipboardFormatProbe::Failed | ClipboardFormatProbe::Present(_) => {
-            push_omitted(&mut package, ClipboardFormatKind::Image)
-        }
-    }
-
-    match reader.probe_files() {
-        ClipboardFormatProbe::Absent | ClipboardFormatProbe::Present(0) => {}
-        ClipboardFormatProbe::Failed => return Err(RequiredFormatFailure::Files),
-        ClipboardFormatProbe::Present(count) if count > MAX_FILES => {
-            push_omitted(&mut package, ClipboardFormatKind::Files)
-        }
-        ClipboardFormatProbe::Present(count) => match reader.read_files() {
-            Ok(Some(paths)) if paths.len() == count && paths.len() <= MAX_FILES => {
-                let paths = paths.into_iter().map(PathBuf::from).collect::<Vec<_>>();
-                package.files = paths.iter().map(CapturedFile::missing).collect();
-            }
-            Ok(_) | Err(()) => return Err(RequiredFormatFailure::Files),
-        },
-    }
-
-    if !package.files.is_empty() {
-        package.plain_text = None;
-        package.html = None;
-        package.rtf = None;
-    } else if package.plain_text.is_none() {
+    if package.plain_text.is_none() {
         if package.html.take().is_some() {
             push_omitted(&mut package, ClipboardFormatKind::Html);
         }
         if package.rtf.take().is_some() {
             push_omitted(&mut package, ClipboardFormatKind::Rtf);
         }
-    }
-
-    if !matches!(reader.probe_objects(), ClipboardFormatProbe::Absent) {
-        // 注册格式可能由 OLE IDataObject 延迟渲染，或承载进程相关句柄。这里保留同一
-        // 剪贴板对象可安全读取的标准表示，并明确记录未持久化的不透明对象格式。
-        push_omitted(&mut package, ClipboardFormatKind::Object);
     }
 
     Ok(package)
@@ -534,10 +521,11 @@ fn read_package_with_guard<G>(
     guard: G,
     reader: &impl ClipboardFormatReader,
     before: Option<u64>,
+    fallback_sequence: Option<u64>,
     observe_after: impl FnOnce() -> Option<u64>,
     metadata: impl Fn(&Path) -> Option<FileMetadataSnapshot>,
 ) -> PackageReadOutcome {
-    let result = capture_package_from(reader);
+    let result = capture_package(reader, before.is_some() && before == fallback_sequence);
     drop(guard);
     let after = observe_after();
     let mut outcome = classify_package_read(before, after, result);
@@ -565,7 +553,7 @@ fn suppressed_package_after_guard<G>(
     }
 }
 
-pub(crate) fn package_payload(package: &FormatPackage) -> Option<PackagePayload> {
+pub(crate) fn package_payload(package: FormatPackage) -> Option<PackagePayload> {
     if !package.files.is_empty() {
         return Some(PackagePayload {
             kind: "file",
@@ -578,11 +566,11 @@ pub(crate) fn package_payload(package: &FormatPackage) -> Option<PackagePayload>
             formats: vec![ClipboardFormatKind::Files],
             html: None,
             rtf_base64: None,
-            files: package.files.clone(),
+            files: package.files,
         });
     }
 
-    let plain_text = package.plain_text.as_ref()?.clone();
+    let plain_text = package.plain_text?;
     let mut formats = vec![ClipboardFormatKind::Text];
     if package.html.is_some() {
         formats.push(ClipboardFormatKind::Html);
@@ -594,8 +582,8 @@ pub(crate) fn package_payload(package: &FormatPackage) -> Option<PackagePayload>
         kind: "text",
         content: plain_text,
         formats,
-        html: package.html.clone(),
-        rtf_base64: package.rtf.as_ref().map(|rtf| STANDARD.encode(rtf)),
+        html: package.html,
+        rtf_base64: package.rtf.map(|rtf| STANDARD.encode(rtf)),
         files: Vec::new(),
     })
 }
@@ -657,10 +645,13 @@ pub(crate) fn classify_package_read(
         return PackageReadOutcome::Retryable;
     }
     match result {
-        Ok(package) if package_payload(&package).is_some() => PackageReadOutcome::Captured {
-            package,
-            sequence: after,
-        },
+        // 分类和粘贴校验不需要复制正文或把 RTF 编成 Base64。
+        Ok(package) if package.plain_text.is_some() || !package.files.is_empty() => {
+            PackageReadOutcome::Captured {
+                package,
+                sequence: after,
+            }
+        }
         Ok(package) => PackageReadOutcome::Ignored {
             package,
             sequence: after,
@@ -1088,7 +1079,7 @@ fn clipboard_file_count() -> Result<usize, ()> {
 }
 
 #[cfg(target_os = "windows")]
-fn read_windows_format_package(verify: bool) -> PackageReadOutcome {
+fn read_windows_format_package(verify: bool, fallback_sequence: Option<u64>) -> PackageReadOutcome {
     let html_format = clipboard_win::formats::Html::new();
     let rtf_format = clipboard_win::raw::register_format("Rich Text Format").map(|code| code.get());
     let png_format = clipboard_win::raw::register_format("PNG").map(|code| code.get());
@@ -1118,6 +1109,7 @@ fn read_windows_format_package(verify: bool) -> PackageReadOutcome {
             history_control_formats: history_controls.registered_ids(),
         },
         before,
+        if verify { None } else { fallback_sequence },
         || clipboard_win::raw::seq_num().map(|sequence| u64::from(sequence.get())),
         |path| if verify { None } else { system_metadata(path) },
     );
@@ -1136,18 +1128,18 @@ fn read_windows_format_package(verify: bool) -> PackageReadOutcome {
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) fn read_format_package() -> PackageReadOutcome {
-    read_windows_format_package(false)
+pub(crate) fn read_format_package(fallback_sequence: Option<u64>) -> PackageReadOutcome {
+    read_windows_format_package(false, fallback_sequence)
 }
 
 #[cfg(not(target_os = "windows"))]
-pub(crate) fn read_format_package() -> PackageReadOutcome {
+pub(crate) fn read_format_package(_fallback_sequence: Option<u64>) -> PackageReadOutcome {
     PackageReadOutcome::Retryable
 }
 
 pub(crate) fn read_format_package_for_verification() -> PackageReadOutcome {
     #[cfg(target_os = "windows")]
-    return read_windows_format_package(true);
+    return read_windows_format_package(true, None);
     #[cfg(not(target_os = "windows"))]
     PackageReadOutcome::Retryable
 }
@@ -1383,6 +1375,12 @@ mod tests {
 
     use super::*;
 
+    fn capture_package_from(
+        reader: &impl ClipboardFormatReader,
+    ) -> Result<FormatPackage, RequiredFormatFailure> {
+        capture_package(reader, false)
+    }
+
     struct FakeReader {
         plain: Result<Option<String>, ()>,
         plain_probe: Option<ClipboardFormatProbe<usize>>,
@@ -1607,7 +1605,11 @@ mod tests {
     #[test]
     fn plain_html_and_rtf_map_to_one_searchable_payload_with_fixed_format_order() {
         let package = rich_package();
-        let payload = package_payload(&package).expect("plain text makes the record searchable");
+        let text_ptr = package.plain_text.as_ref().unwrap().as_ptr();
+        let html_ptr = package.html.as_ref().unwrap().as_ptr();
+        let payload = package_payload(package).expect("plain text makes the record searchable");
+        assert_eq!(payload.content.as_ptr(), text_ptr);
+        assert_eq!(payload.html.as_ref().unwrap().as_ptr(), html_ptr);
 
         assert_eq!(payload.kind, "text");
         assert_eq!(payload.content, "QuickPaste");
@@ -1927,6 +1929,110 @@ mod tests {
     }
 
     #[test]
+    fn file_fallback_keeps_complete_text_only_on_the_last_stable_capture() {
+        let reader = FakeReader {
+            plain: Ok(Some("fallback".into())),
+            html_probe: ClipboardFormatProbe::Present(20),
+            html: Ok(Some("<b>fallback</b>".into())),
+            file_probe: ClipboardFormatProbe::Present(2),
+            files: Ok(Some(vec!["first.txt".into()])),
+            ..FakeReader::default()
+        };
+        let attempt = |before, fallback, after| {
+            read_package_with_guard(
+                (),
+                &reader,
+                before,
+                fallback,
+                || after,
+                |_| panic!("partial file list"),
+            )
+        };
+        for (before, fallback, after) in [
+            (Some(7), None, Some(7)),
+            (Some(8), Some(7), Some(8)),
+            (Some(7), Some(7), Some(8)),
+            (None, None, None),
+        ] {
+            assert!(matches!(
+                attempt(before, fallback, after),
+                PackageReadOutcome::Retryable
+            ));
+        }
+        let PackageReadOutcome::Captured {
+            package,
+            sequence: Some(7),
+        } = attempt(Some(7), Some(7), Some(7))
+        else {
+            panic!("expected readable text")
+        };
+        assert_eq!(package.plain_text.as_deref(), Some("fallback"));
+        assert_eq!(package.html.as_deref(), Some("<b>fallback</b>"));
+        assert!(package.files.is_empty());
+        assert_eq!(package.omitted_formats, vec![ClipboardFormatKind::Files]);
+    }
+
+    #[test]
+    fn final_file_failure_only_allows_bounded_image_fallback_without_text() {
+        let mut reader = FakeReader {
+            file_probe: ClipboardFormatProbe::Failed,
+            ..FakeReader::default()
+        };
+        for image in [
+            ClipboardFormatProbe::Absent,
+            ClipboardFormatProbe::Failed,
+            ClipboardFormatProbe::Present(0),
+            ClipboardFormatProbe::Present(MAX_CLIPBOARD_IMAGE_SOURCE_BYTES + 1),
+        ] {
+            reader.image_probe = image;
+            assert_eq!(
+                capture_package(&reader, true),
+                Err(RequiredFormatFailure::Files)
+            );
+        }
+        reader.image_probe = ClipboardFormatProbe::Present(1024);
+        for plain in [Ok(None), Err(())] {
+            reader.plain = plain;
+            assert_eq!(
+                capture_package(&reader, false),
+                Err(RequiredFormatFailure::Files)
+            );
+            let package = capture_package(&reader, true).expect("allow guarded image read");
+            assert!(package
+                .omitted_formats
+                .contains(&ClipboardFormatKind::Files));
+            assert!(!package
+                .omitted_formats
+                .contains(&ClipboardFormatKind::Image));
+            assert!(matches!(
+                classify_package_read(Some(7), Some(7), Ok(package)),
+                PackageReadOutcome::Ignored {
+                    sequence: Some(7),
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn recovered_files_take_priority_without_requesting_rich_text() {
+        let reader = FakeReader {
+            plain: Ok(Some("fallback".into())),
+            file_probe: ClipboardFormatProbe::Present(1),
+            files: Ok(Some(vec!["complete.txt".into()])),
+            ..FakeReader::default()
+        };
+        for fallback in [false, true] {
+            let package = capture_package(&reader, fallback).expect("recovered files");
+            assert!(package.plain_text.is_none());
+            assert_eq!(package.files[0].path, "complete.txt");
+            assert!(package.omitted_formats.is_empty());
+        }
+        assert_eq!(reader.html_probes.get(), 0);
+        assert_eq!(reader.rtf_probes.get(), 0);
+    }
+
+    #[test]
     fn advertised_failed_file_count_is_retryable_while_empty_hdrop_is_ignored() {
         let failed = FakeReader {
             plain: Ok(Some("plain".into())),
@@ -1952,7 +2058,7 @@ mod tests {
             ..FakeReader::default()
         };
         let empty_package = capture_package_from(&empty_only).expect("empty CF_HDROP is ignored");
-        assert!(package_payload(&empty_package).is_none());
+        assert!(package_payload(empty_package.clone()).is_none());
         assert!(matches!(
             classify_package_read(Some(88), Some(88), Ok(empty_package)),
             PackageReadOutcome::Ignored {
@@ -2020,7 +2126,7 @@ mod tests {
         let package =
             capture_package_from(&reader).expect("orphan rich formats are safely omitted");
 
-        assert!(package_payload(&package).is_none());
+        assert!(package_payload(package.clone()).is_none());
         assert_eq!(
             package.omitted_formats,
             vec![ClipboardFormatKind::Html, ClipboardFormatKind::Rtf,]
@@ -2115,6 +2221,7 @@ mod tests {
             },
             &reader,
             Some(77),
+            None,
             || {
                 assert!(!open.get());
                 events.borrow_mut().push("sequence");

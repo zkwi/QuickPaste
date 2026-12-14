@@ -2,7 +2,7 @@
 
 本文件由 `node scripts/generate-npm-notices.mjs` 根据 `package-lock.json` 和已安装的 production dependency closure 生成。开发依赖不会进入 Vite/Tauri 运行时包，因此不在表内。
 
-锁文件 SHA-256：`425F4883941CD5322D6691222C08D5C42691BA66D96B7E693F1D4D23BC959C58`。
+锁文件 SHA-256：`6C64338FA222CD2B2272E7D4AF6A23B1E8CA22089616A07118E3D64793CF0702`。
 
 ## 组件清单
 
@@ -14,15 +14,15 @@
 | [@babel/types](https://github.com/babel/babel) | 7.29.11 | `MIT` |
 | [@jridgewell/sourcemap-codec](https://github.com/jridgewell/sourcemaps) | 1.5.5 | `MIT` |
 | [@tauri-apps/api](https://github.com/tauri-apps/tauri) | 2.11.1 | `Apache-2.0 OR MIT` |
-| [@vue/compiler-core](https://github.com/vuejs/core) | 3.5.44 | `MIT` |
-| [@vue/compiler-dom](https://github.com/vuejs/core) | 3.5.44 | `MIT` |
-| [@vue/compiler-sfc](https://github.com/vuejs/core) | 3.5.44 | `MIT` |
-| [@vue/compiler-ssr](https://github.com/vuejs/core) | 3.5.44 | `MIT` |
-| [@vue/reactivity](https://github.com/vuejs/core) | 3.5.44 | `MIT` |
-| [@vue/runtime-core](https://github.com/vuejs/core) | 3.5.44 | `MIT` |
-| [@vue/runtime-dom](https://github.com/vuejs/core) | 3.5.44 | `MIT` |
-| [@vue/server-renderer](https://github.com/vuejs/core) | 3.5.44 | `MIT` |
-| [@vue/shared](https://github.com/vuejs/core) | 3.5.44 | `MIT` |
+| [@vue/compiler-core](https://github.com/vuejs/core) | 3.5.45 | `MIT` |
+| [@vue/compiler-dom](https://github.com/vuejs/core) | 3.5.45 | `MIT` |
+| [@vue/compiler-sfc](https://github.com/vuejs/core) | 3.5.45 | `MIT` |
+| [@vue/compiler-ssr](https://github.com/vuejs/core) | 3.5.45 | `MIT` |
+| [@vue/reactivity](https://github.com/vuejs/core) | 3.5.45 | `MIT` |
+| [@vue/runtime-core](https://github.com/vuejs/core) | 3.5.45 | `MIT` |
+| [@vue/runtime-dom](https://github.com/vuejs/core) | 3.5.45 | `MIT` |
+| [@vue/server-renderer](https://github.com/vuejs/core) | 3.5.45 | `MIT` |
+| [@vue/shared](https://github.com/vuejs/core) | 3.5.45 | `MIT` |
 | [csstype](https://github.com/frenic/csstype) | 3.2.3 | `MIT` |
 | [entities](https://github.com/fb55/entities) | 7.0.1 | `BSD-2-Clause` |
 | [estree-walker](https://github.com/Rich-Harris/estree-walker) | 2.0.2 | `MIT` |
@@ -35,7 +35,7 @@
 | [postcss](https://github.com/postcss/postcss) | 8.5.32 | `MIT` |
 | [source-map-js](https://github.com/7rulnik/source-map-js) | 1.2.2 | `BSD-3-Clause` |
 | [typescript](https://github.com/microsoft/TypeScript) | 6.0.3 | `Apache-2.0` |
-| [vue](https://github.com/vuejs/core) | 3.5.44 | `MIT` |
+| [vue](https://github.com/vuejs/core) | 3.5.45 | `MIT` |
 
 ## 包内许可证原文
 
@@ -188,7 +188,7 @@ SOFTWARE.
 该 npm 包声明为 `Apache-2.0 OR MIT`，但发布的 npm tarball 没有单独携带许可证文件。上游仓库：https://github.com/tauri-apps/tauri。对应标准许可证全文同时包含在随包分发的 `THIRD_PARTY_LICENSES_RUST.md` 中。
 
 <details>
-<summary>@vue/compiler-core 3.5.44 — LICENSE</summary>
+<summary>@vue/compiler-core 3.5.45 — LICENSE</summary>
 
 <pre>
 The MIT License (MIT)
@@ -217,7 +217,7 @@ THE SOFTWARE.
 </details>
 
 <details>
-<summary>@vue/compiler-dom 3.5.44 — LICENSE</summary>
+<summary>@vue/compiler-dom 3.5.45 — LICENSE</summary>
 
 <pre>
 The MIT License (MIT)
@@ -246,7 +246,7 @@ THE SOFTWARE.
 </details>
 
 <details>
-<summary>@vue/compiler-sfc 3.5.44 — LICENSE</summary>
+<summary>@vue/compiler-sfc 3.5.45 — LICENSE</summary>
 
 <pre>
 The MIT License (MIT)
@@ -275,7 +275,7 @@ THE SOFTWARE.
 </details>
 
 <details>
-<summary>@vue/compiler-ssr 3.5.44 — LICENSE</summary>
+<summary>@vue/compiler-ssr 3.5.45 — LICENSE</summary>
 
 <pre>
 The MIT License (MIT)
@@ -304,7 +304,7 @@ THE SOFTWARE.
 </details>
 
 <details>
-<summary>@vue/reactivity 3.5.44 — LICENSE</summary>
+<summary>@vue/reactivity 3.5.45 — LICENSE</summary>
 
 <pre>
 The MIT License (MIT)
@@ -333,7 +333,7 @@ THE SOFTWARE.
 </details>
 
 <details>
-<summary>@vue/runtime-core 3.5.44 — LICENSE</summary>
+<summary>@vue/runtime-core 3.5.45 — LICENSE</summary>
 
 <pre>
 The MIT License (MIT)
@@ -362,7 +362,7 @@ THE SOFTWARE.
 </details>
 
 <details>
-<summary>@vue/runtime-dom 3.5.44 — LICENSE</summary>
+<summary>@vue/runtime-dom 3.5.45 — LICENSE</summary>
 
 <pre>
 The MIT License (MIT)
@@ -391,7 +391,7 @@ THE SOFTWARE.
 </details>
 
 <details>
-<summary>@vue/server-renderer 3.5.44 — LICENSE</summary>
+<summary>@vue/server-renderer 3.5.45 — LICENSE</summary>
 
 <pre>
 The MIT License (MIT)
@@ -420,7 +420,7 @@ THE SOFTWARE.
 </details>
 
 <details>
-<summary>@vue/shared 3.5.44 — LICENSE</summary>
+<summary>@vue/shared 3.5.45 — LICENSE</summary>
 
 <pre>
 The MIT License (MIT)
@@ -816,7 +816,7 @@ END OF TERMS AND CONDITIONS
 </details>
 
 <details>
-<summary>vue 3.5.44 — LICENSE</summary>
+<summary>vue 3.5.45 — LICENSE</summary>
 
 <pre>
 The MIT License (MIT)

@@ -4,9 +4,9 @@ import { test } from 'node:test'
 import { validateProjectMetadata } from './check-versions.mjs'
 
 const CHECKOUT_ACTION = 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
-const SETUP_NODE_ACTION = 'actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1'
-const RUST_TOOLCHAIN_ACTION = 'dtolnay/rust-toolchain@599c45df1a24c1c63ae1129a7e59f46654b8fb66'
-const RUST_CACHE_ACTION = 'Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32'
+const SETUP_NODE_ACTION = 'actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce'
+const RUST_TOOLCHAIN_ACTION = 'dtolnay/rust-toolchain@532739a547c01aa70c7d8df1c06fd72b37f86102'
+const RUST_CACHE_ACTION = 'Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266'
 const RUST_AUDIT_ACTION = 'rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998'
 
 function validMetadata() {
@@ -52,7 +52,7 @@ function validMetadata() {
       'name = "quickpaste"',
       'version = "0.1.0"',
       'publish = false',
-      'rust-version = "1.89"',
+      'rust-version = "1.90"',
       '',
       '[dependencies]',
     ].join('\n'),
@@ -64,13 +64,13 @@ function validMetadata() {
     nvmrc: '22.14.0\n',
     rustToolchain: [
       '[toolchain]',
-      'channel = "1.89.0"',
+      'channel = "1.90.0"',
       'components = ["clippy", "rustfmt"]',
     ].join('\n'),
     ciWorkflow: [
       `uses: ${CHECKOUT_ACTION} # v7.0.1`,
-      `uses: ${SETUP_NODE_ACTION} # v7.1.0`,
-      `uses: ${RUST_TOOLCHAIN_ACTION} # 1.89.0`,
+      `uses: ${SETUP_NODE_ACTION} # v7.2.0`,
+      `uses: ${RUST_TOOLCHAIN_ACTION} # 1.90.0`,
       `uses: ${RUST_CACHE_ACTION} # v2`,
       `uses: ${RUST_AUDIT_ACTION} # v2.0.0`,
     ].join('\n'),
@@ -118,13 +118,13 @@ test('validateProjectMetadata catches version and toolchain drift', () => {
   metadata.packageLock.packages[''].version = '0.2.0'
   metadata.cargoLock = metadata.cargoLock.replace('version = "0.1.0"', 'version = "0.2.0"')
   metadata.nvmrc = '22.13.0\n'
-  metadata.rustToolchain = metadata.rustToolchain.replace('1.89.0', '1.90.0')
+  metadata.rustToolchain = metadata.rustToolchain.replace('1.90.0', '1.91.0')
 
   assert.deepEqual(validateProjectMetadata(metadata), [
     '版本号不一致：package-lock.json packages[""].version = 0.2.0（期望 0.1.0）',
     '版本号不一致：src-tauri/Cargo.lock quickpaste = 0.2.0（期望 0.1.0）',
     '.nvmrc = 22.13.0，与 package.json devEngines.runtime.version = 22.14.0 不一致',
-    'rust-toolchain.toml channel = 1.90.0，与 Cargo.toml rust-version = 1.89 不一致',
+    'rust-toolchain.toml channel = 1.91.0，与 Cargo.toml rust-version = 1.90 不一致',
   ])
 })
 
@@ -168,7 +168,7 @@ test('validateProjectMetadata rejects movable GitHub Action tags', () => {
 
   assert.deepEqual(validateProjectMetadata(metadata), [
     'CI 必须固定 actions/checkout 到批准的 v7.0.1 提交',
-    'CI 必须固定 actions/setup-node 到批准的 v7.1.0 提交',
+    'CI 必须固定 actions/setup-node 到批准的 v7.2.0 提交',
     'CI 使用未批准的 GitHub Action：actions/checkout@v7',
     'CI 使用未批准的 GitHub Action：actions/setup-node@v7',
   ])
@@ -207,7 +207,7 @@ test('validateProjectMetadata protects setup-node npm cache bootstrap from the p
   const metadata = validMetadata()
   metadata.ciWorkflow += `\n${[
     '      - name: Set up Node.js',
-    `        uses: ${SETUP_NODE_ACTION} # v7.1.0`,
+    `        uses: ${SETUP_NODE_ACTION} # v7.2.0`,
     '        with:',
     '          node-version-file: .nvmrc',
     '          cache: npm',
@@ -223,7 +223,7 @@ test('validateProjectMetadata rejects npm_config_force nested under setup-node w
   const metadata = validMetadata()
   metadata.ciWorkflow += `\n${[
     '      - name: Set up Node.js',
-    `        uses: ${SETUP_NODE_ACTION} # v7.1.0`,
+    `        uses: ${SETUP_NODE_ACTION} # v7.2.0`,
     '        with:',
     '          node-version-file: .nvmrc',
     '          cache: npm',

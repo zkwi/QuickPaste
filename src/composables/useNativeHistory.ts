@@ -89,6 +89,8 @@ export function useNativeHistory(options: UseNativeHistoryOptions) {
 
   function invalidateQuery() {
     generation += 1
+    pageLoading.value = false
+    refreshGeneration.value = null
     abortActiveQueryWaits()
     clearSearchIndicator()
     invalidatePayloads()
@@ -200,7 +202,9 @@ export function useNativeHistory(options: UseNativeHistoryOptions) {
     if (!descriptor || append && (!cursor || pageLoading.value)) return false
 
     const requestedKey = descriptorQueryKey(descriptor)
-    if (!append && !force && options.historyState.value === 'ready' && requestedKey === appliedQueryKey.value) return true
+    const samePage = requestedKey === appliedQueryKey.value && refreshGeneration.value === null
+    if (append && !samePage) return false
+    if (!append && !force && options.historyState.value === 'ready' && samePage) return true
     const requestGeneration = append ? generation : ++generation
     if (!append) {
       abortActiveQueryWaits()
@@ -208,7 +212,8 @@ export function useNativeHistory(options: UseNativeHistoryOptions) {
       scheduleSearchIndicator(requestGeneration)
       invalidatePayloads()
       options.onQueryStarted()
-      nextCursor.value = undefined
+      // 游标与已显示的页面一起替换。取消在途搜索时，原列表仍可继续翻页。
+      pageLoading.value = false
     } else {
       pageLoading.value = true
     }
@@ -233,7 +238,7 @@ export function useNativeHistory(options: UseNativeHistoryOptions) {
         }
         return options.applyPage(page, append, requestGeneration, requestedKey, resolvedUpsertIds)
       } finally {
-        if (append || requestGeneration === generation) pageLoading.value = false
+        if (append && requestGeneration === generation) pageLoading.value = false
         if (!append && refreshGeneration.value === requestGeneration) {
           refreshGeneration.value = null
           clearSearchIndicator()

@@ -361,6 +361,14 @@ describe('quick-panel density contract', () => {
     expect(styles).not.toContain('filter: brightness(0.97)')
   })
 
+  it('keeps search popovers opaque in both themes and shortcuts accessible in a short window', () => {
+    expect(styles.match(/--surface-popover:\s*#[\da-f]{6};/gi)).toHaveLength(2)
+    for (const selector of ['.source-suggestions', '.quick-search-help']) {
+      expect(cssRule(selector)).toContain('background: var(--surface-popover)')
+    }
+    expect(cssRule('.quick-search-help')).toContain('overflow-y: auto')
+  })
+
   it('keeps scroll containment, search-loading dimming, directional hover preview transitions, and snippet editor modal motion', () => {
     expect(cssRule('.clip-list')).toMatch(/overscroll-behavior:\s*contain/)
     expect(cssRule('.manager-list')).toMatch(/overscroll-behavior:\s*contain/)

@@ -2416,6 +2416,46 @@ describe('native setting reliability', () => {
       .filter(Boolean)).toEqual([])
   })
 
+  it('keeps selection, scroll and manager checkboxes when IME is dismissed without a change', async () => {
+    vi.useFakeTimers()
+    legacyHistory = ['first', 'second'].map((text, i) => ({
+      id: text, kind: 'text', title: text, content: text, sourceApp: 'Editor',
+      copiedAt: `2026-07-24T0${3 - i}:00:00.000Z`, pinned: false, formats: ['text'], searchTerms: [],
+    }))
+    const wrapper = mount(App, { attachTo: document.body })
+    await flushPromises()
+    const quick = wrapper.get('[data-testid="search-input"]')
+    await quick.trigger('keydown', { key: 'ArrowDown' })
+    await flushPromises()
+    const list = wrapper.get('.clip-list').element
+    list.scrollTop = 148
+    historyMocks.queryNativeHistory.mockClear()
+    await quick.trigger('compositionstart')
+    await quick.setValue('pin')
+    await quick.setValue('')
+    await quick.trigger('compositionend')
+    await vi.advanceTimersByTimeAsync(150)
+    expect(historyMocks.queryNativeHistory).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-clip-id="second"]').classes()).toContain('is-selected')
+    expect(list.scrollTop).toBe(148)
+
+    await wrapper.get('[data-testid="open-library"]').trigger('click')
+    await flushPromises()
+    const manager = wrapper.get('[data-testid="manager-search-input"]')
+    await wrapper.get('[data-manager-clip-id="second"]').trigger('keydown', { key: ' ' })
+    const managerList = wrapper.get('.manager-list').element
+    managerList.scrollTop = 130
+    historyMocks.queryNativeHistory.mockClear()
+    await manager.trigger('compositionstart')
+    await manager.setValue('han')
+    await manager.setValue('')
+    await manager.trigger('compositionend')
+    await vi.advanceTimersByTimeAsync(150)
+    expect(managerList.scrollTop).toBe(130)
+    expect(wrapper.get<HTMLInputElement>('[data-testid="manager-select-second"]').element.checked).toBe(true)
+    expect(historyMocks.queryNativeHistory).not.toHaveBeenCalled()
+  })
+
   it('does not query intermediate Chinese IME values and queries compositionend immediately', async () => {
     vi.useFakeTimers()
     historyMocks.queryNativeHistory.mockReset().mockResolvedValue({ items: [], totalCount: 0 })
@@ -3441,6 +3481,7 @@ describe('native setting reliability', () => {
   })
 
   it('keeps manager focus separate from a frozen all-matching selection and preserves failure state', async () => {
+    vi.useFakeTimers()
     const newest = {
       id: 'selection-newest', kind: 'text', title: '最新', content: 'new', sourceApp: 'Editor',
       copiedAt: '2026-07-19T10:02:00.000Z', pinned: false, permanent: false,
@@ -3530,6 +3571,10 @@ describe('native setting reliability', () => {
     expect(document.activeElement).toBe(first.element)
 
     await search.setValue('仍保留')
+    await first.trigger('keydown', { key: ' ' })
+    expect(wrapper.get('[data-testid="manager-selected-count"]').text()).toContain('0')
+    await vi.advanceTimersByTimeAsync(125)
+    await flushPromises()
     await first.trigger('focus')
     await first.trigger('keydown', { key: ' ' })
     expect(wrapper.get('[data-testid="manager-selected-count"]').text()).toContain('1')
@@ -3825,6 +3870,132 @@ describe('native setting reliability', () => {
     expect(clipboardMocks.pasteText).not.toHaveBeenCalled()
     expect(wrapper.get('.feedback-toast').text()).toContain('没有找到相关内容')
     wrapper.unmount()
+  })
+
+  it('uses the settled result for Ctrl+C and never copies an older row on a miss', async () => {
+    vi.useFakeTimers()
+    legacyHistory = ['older', 'target'].map((text, i) => ({
+      id: text, kind: 'text', title: text, content: text, sourceApp: 'Editor',
+      copiedAt: `2026-07-24T0${3 - i}:00:00.000Z`, pinned: false, formats: ['text'], searchTerms: [],
+    }))
+    const wrapper = mount(App, { attachTo: document.body })
+    await flushPromises()
+    const search = wrapper.get<HTMLInputElement>('[data-testid="search-input"]')
+    search.element.focus()
+    for (const text of ['unmatched', 'target']) {
+      await search.setValue(text)
+      search.element.setSelectionRange(1, 1)
+      await search.trigger('keydown', { key: 'c', ctrlKey: true })
+      await flushPromises()
+    }
+    expect(clipboardMocks.copyText.mock.calls).toEqual([['target']])
+    expect(clipboardMocks.pasteText).not.toHaveBeenCalled()
+  })
+
+  it('keeps Shift+Delete from deleting an unseen result or the previous list while a search settles', async () => {
+    vi.useFakeTimers()
+    legacyHistory = ['older', 'target'].map((text, i) => ({
+      id: text, kind: 'text', title: text, content: text, sourceApp: 'Editor',
+      copiedAt: `2026-07-24T0${3 - i}:00:00.000Z`, pinned: false, formats: ['text'], searchTerms: [],
+    }))
+    const wrapper = mount(App, { attachTo: document.body })
+    await flushPromises()
+    const search = wrapper.get<HTMLInputElement>('[data-testid="search-input"]')
+    search.element.focus()
+    await search.setValue('target')
+    await search.trigger('keydown', { key: 'Delete', shiftKey: true })
+    await vi.advanceTimersByTimeAsync(500)
+    await flushPromises()
+    expect(legacyHistory.map((item) => item.id)).toEqual(['older', 'target'])
+    expect(wrapper.find('[data-testid="undo-delete"]').exists()).toBe(false)
+    await search.trigger('keydown', { key: 'Delete', shiftKey: true })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="undo-delete"]').exists()).toBe(true)
+  })
+
+  it.each(['quick', 'library'])('does not append the previous cursor during a debounced %s search', async (view) => {
+    vi.useFakeTimers()
+    const row = {
+      id: 'older', kind: 'text', title: 'older', content: 'older', sourceApp: 'Editor',
+      copiedAt: '2026-07-24T03:00:00.000Z', pinned: false, formats: ['text'], searchTerms: [],
+    }
+    const cursor = encodeHistoryCursor(row.copiedAt, row.id)
+    historyMocks.queryNativeHistory.mockImplementation(async (query) => !query.text
+      ? { items: [row], totalCount: 2, nextCursor: cursor }
+      : { items: [{ ...row, id: 'target', content: 'target', title: 'target' }], totalCount: 1 })
+    const wrapper = mount(App, { attachTo: document.body })
+    await flushPromises()
+    if (view === 'library') {
+      await wrapper.get('[data-testid="open-library"]').trigger('click')
+      await flushPromises()
+    }
+    const list = wrapper.get(view === 'quick' ? '.clip-list' : '.manager-list')
+    historyMocks.queryNativeHistory.mockClear()
+    await wrapper.get(view === 'quick' ? '[data-testid="search-input"]' : '[data-testid="manager-search-input"]').setValue('target')
+    Object.defineProperties(list.element, {
+      clientHeight: { configurable: true, value: 300 },
+      scrollHeight: { configurable: true, value: 500 },
+      scrollTop: { configurable: true, writable: true, value: 185 },
+    })
+    await list.trigger('scroll')
+    await vi.advanceTimersByTimeAsync(125)
+    await flushPromises()
+    expect(historyMocks.queryNativeHistory.mock.calls.map(([query]) => [query.text, query.cursor])).toEqual([['target', undefined]])
+    expect(wrapper.find('[data-clip-id="older"], [data-manager-clip-id="older"]').exists()).toBe(false)
+  })
+
+  it('preserves the first page cursor when a slow search is cleared before it returns', async () => {
+    vi.useFakeTimers()
+    const row = {
+      id: 'first', kind: 'text', title: 'first', content: 'first', sourceApp: 'Editor',
+      copiedAt: '2026-07-24T03:00:00.000Z', pinned: false, formats: ['text'], searchTerms: [],
+    }
+    const cursor = encodeHistoryCursor(row.copiedAt, row.id)
+    const firstPage = { items: [row], nextCursor: cursor, totalCount: 2 }
+    let finishSearch!: (page: { items: unknown[]; totalCount: number }) => void
+    historyMocks.queryNativeHistory.mockImplementation((query) => {
+      if (query.text) return new Promise((resolve) => { finishSearch = resolve })
+      return Promise.resolve(query.cursor
+        ? { items: [{ ...row, id: 'second', title: 'second' }], totalCount: 2 }
+        : firstPage)
+    })
+    const wrapper = mount(App, { attachTo: document.body })
+    await flushPromises()
+    const search = wrapper.get('[data-testid="search-input"]')
+    await search.setValue('slow')
+    await vi.advanceTimersByTimeAsync(125)
+    await search.setValue('')
+    await flushPromises()
+    finishSearch({ items: [], totalCount: 0 })
+    await flushPromises()
+    await wrapper.get('[data-testid="history-load-more"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-clip-id="first"]').exists()).toBe(true)
+    expect(wrapper.find('[data-clip-id="second"]').exists()).toBe(true)
+  })
+
+  it('does not repeat manager row deletion or delete rows belonging to a pending filter', async () => {
+    vi.useFakeTimers()
+    legacyHistory = ['older', 'target'].map((text, i) => ({
+      id: text, kind: 'text', title: text, content: text, sourceApp: 'Editor',
+      copiedAt: `2026-07-24T0${3 - i}:00:00.000Z`, pinned: false, formats: ['text'], searchTerms: [],
+    }))
+    const wrapper = mount(App, { attachTo: document.body })
+    await flushPromises()
+    await wrapper.get('[data-testid="open-library"]').trigger('click')
+    await flushPromises()
+    const older = wrapper.get('[data-manager-clip-id="older"]')
+    await older.trigger('keydown', { key: 'Delete', repeat: true })
+    expect(wrapper.find('[data-manager-clip-id="older"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="manager-search-input"]').setValue('target')
+    await older.trigger('keydown', { key: 'Delete' })
+    await older.trigger('keydown', { key: 'Enter' })
+    await older.trigger('keydown', { key: 'c', ctrlKey: true })
+    await vi.advanceTimersByTimeAsync(500)
+    await flushPromises()
+    expect(legacyHistory.map((item) => item.id)).toEqual(['older', 'target'])
+    expect(clipboardMocks.copyText).not.toHaveBeenCalled()
+    expect(clipboardMocks.pasteText).not.toHaveBeenCalled()
   })
 
   it('freezes quick list scroll, selection, and highlights while composing Chinese IME and shows loading indicator for slow searches', async () => {

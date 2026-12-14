@@ -129,7 +129,7 @@ fn base_item(index: usize, kind: &str) -> HistoryItem {
         source_app_icon: None,
         copied_at: copied_at.clone(),
         updated_at: copied_at,
-        pinned: index % 17 == 0,
+        pinned: index.is_multiple_of(17),
         permanent: false,
         collection_id: match index % 4 {
             0 => Some("work".into()),

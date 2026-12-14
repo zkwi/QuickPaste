@@ -4,8 +4,8 @@ QuickPaste 自身当前为 `UNLICENSED`、保留全部权利；下列许可证�
 
 Windows x64 安装包随附以下完整、锁文件驱动的第三方清单和许可证原文：
 
-- [npm production 依赖](THIRD_PARTY_LICENSES_NPM.md)：28 个包；`package-lock.json` SHA-256 `5775C00DEDA0AD2E9A76F45CF4FAF717C98EA67465C12FC42DD3E865DF5663BE`。
-- [Rust Windows normal/build 依赖](THIRD_PARTY_LICENSES_RUST.md)：324 个第三方 crate；`src-tauri/Cargo.lock` SHA-256 `62F9C40B6B3A2C5A4D47D0B01BA23439F54D1615DE65B6CBFB8C870E4A3F0973`。
+- [npm production 依赖](THIRD_PARTY_LICENSES_NPM.md)：28 个包；`package-lock.json` SHA-256 `D5DF51BA7A4118A9803DA1E994696E84E94FA0B5944F00FFEE54F4B8B636EF65`。
+- [Rust Windows normal/build 依赖](THIRD_PARTY_LICENSES_RUST.md)：325 个第三方 crate；`src-tauri/Cargo.lock` SHA-256 `FAF060FC7C3C7B29FD11AFE6B3AEE8E5D3BB1D48F289EA453CB50D9F957865AC`。
 - [原生安装与数据库组件](THIRD_PARTY_LICENSES_NATIVE.md)：NSIS 3.13（含 LZMA special exception）和 bundled SQLite 3.54.1 public-domain blessing。
 
 常规质量门禁会把以上组件表与 npm production dependency closure、Windows Cargo normal/build 图、两个锁文件哈希和 Tauri bundle resources 逐项核对；依赖变化而声明未更新时构建检查会失败。
@@ -14,11 +14,11 @@ Windows x64 安装包随附以下完整、锁文件驱动的第三方清单和�
 
 候选包使用以下未修改、来自 crates.io registry 的 MPL-2.0 组件；仓库没有对它们使用 Cargo patch 或 git override。精确 Source Code Form 可由下列版本化地址取得：
 
-- [`cssparser 0.36.0`](https://crates.io/api/v1/crates/cssparser/0.36.0/download)
-- [`cssparser-macros 0.6.1`](https://crates.io/api/v1/crates/cssparser-macros/0.6.1/download)
+- [`cssparser 0.37.0`](https://crates.io/api/v1/crates/cssparser/0.37.0/download)
+- [`cssparser-macros 0.7.1`](https://crates.io/api/v1/crates/cssparser-macros/0.7.1/download)
 - [`dtoa-short 0.3.5`](https://crates.io/api/v1/crates/dtoa-short/0.3.5/download)
 - [`option-ext 0.2.0`](https://crates.io/api/v1/crates/option-ext/0.2.0/download)
-- [`selectors 0.36.1`](https://crates.io/api/v1/crates/selectors/0.36.1/download)
+- [`selectors 0.38.0`](https://crates.io/api/v1/crates/selectors/0.38.0/download)
 
 ## WebView2 安装边界
 

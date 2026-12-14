@@ -73,7 +73,7 @@ export interface GlobalKeyboardActions {
   clearQuickSourceFilter: () => void
   pasteSelectedClip: (plainOnly?: boolean) => void
   pasteDirectClip: (index: number) => void
-  copyClip: (clip: ClipboardItem) => void
+  copySelectedClip: () => void
   copyPreviewClip: () => void
   deleteClip: (id: string) => void
   selectWithKeyboard: (delta: number, moveFocus?: boolean) => void
@@ -280,15 +280,15 @@ export function useGlobalKeyboard(
       return
     }
 
-    if (isResultNavigationTarget && state.selectedClip && !event.altKey && !event.metaKey) {
+    if (isResultNavigationTarget && !event.altKey && !event.metaKey) {
       const searchHasSelection = isSearchTarget
         && state.searchInput?.selectionStart !== state.searchInput?.selectionEnd
-      if (copyShortcut && !searchHasSelection) {
+      if (copyShortcut && !searchHasSelection && (state.selectedClip || state.hasPendingSearch)) {
         event.preventDefault()
-        if (!event.repeat) actions.copyClip(state.selectedClip)
+        if (!event.repeat) actions.copySelectedClip()
         return
       }
-      if (!event.ctrlKey && event.key === 'Delete'
+      if (state.selectedClip && !event.ctrlKey && event.key === 'Delete'
         && (event.shiftKey || !isSearchTarget || !state.query)) {
         event.preventDefault()
         if (!event.repeat) actions.deleteClip(state.selectedClip.id)

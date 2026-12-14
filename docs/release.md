@@ -1,6 +1,6 @@
 # Windows 发布检查清单
 
-`0.28.0` 是本次目标 GitHub Release。发布页固定为 <https://github.com/zkwi/QuickPaste/releases/tag/v0.28.0>。本清单把“GitHub 发布渠道”和“验证完成度”分开：本地代码、隐私、许可证、构建和产物核验均为发布阻断项；真实机长循环未完成时必须保留 `pending real-machine`，不得宣称已经全面验收。是否使用 Pre-release 由维护者在发布时明确决定，不能用渠道标签替代验证证据。
+`0.29.0` 是本次目标 GitHub Release。发布页固定为 <https://github.com/zkwi/QuickPaste/releases/tag/v0.29.0>。本清单把“GitHub 发布渠道”和“验证完成度”分开：本地代码、隐私、许可证、构建和产物核验均为发布阻断项；真实机长循环未完成时必须保留 `pending real-machine`，不得宣称已经全面验收。是否使用 Pre-release 由维护者在发布时明确决定，不能用渠道标签替代验证证据。
 
 ## 版本定级
 
@@ -42,12 +42,21 @@ npm run licenses:rust
 npm run licenses:native
 ```
 
-`cargo-about` 只用于生成发布材料，不属于 QuickPaste 构建或运行时依赖。常规质量门禁与构建命令为：
+`cargo-about` 只用于生成发布材料，不属于 QuickPaste 构建或运行时依赖。用干净的 PowerShell 会话执行下列命令。Rust 诊断字符串可能包含本机 Cargo 源码路径，正式构建时映射用户目录。若已有自定义 Rust 参数，先合并原参数，避免覆盖。
 
 ```powershell
 npm ci
+if ($LASTEXITCODE) { throw '依赖安装失败' }
 npm run check
-npm run build:windows
+if ($LASTEXITCODE) { throw '质量检查失败' }
+if ($env:CARGO_ENCODED_RUSTFLAGS -or $env:RUSTFLAGS) { throw '请先核对已有编译参数' }
+try {
+  $env:CARGO_ENCODED_RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=/build"
+  npm run build:windows
+  if ($LASTEXITCODE) { throw 'Windows 构建失败' }
+} finally {
+  Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
+}
 ```
 
 `npm run build:windows` 显式使用 `--bundles nsis --target x86_64-pc-windows-msvc`，避免在其他架构主机上误产非 x64 安装包。候选安装包只能来自：
@@ -85,6 +94,8 @@ foreach ($artifact in $artifacts) {
 ```
 
 把最终安装包的文件名、大小、版本和 SHA-256 写入发布说明。上传后从 GitHub 下载入口重新获取安装包，再核对本地 SHA-256、GitHub `asset.digest` 和大小完全一致。
+
+源码隐私扫描跳过构建目录。发布前另行解包 NSIS 和绿色版 ZIP，检查两份主程序和随附文件中是否嵌入本机用户目录、工作区或临时目录，覆盖 UTF-8、UTF-16LE 和两种斜杠写法。命中时修正构建参数并重建。绿色版仅包含 `QuickPaste.exe` 与四份第三方声明，两种包内的声明须与仓库逐字节一致。
 
 ## 5. Windows 人工验收
 

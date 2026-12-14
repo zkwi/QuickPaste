@@ -1380,7 +1380,10 @@ fn build_search_projection(
 }
 
 fn bounded_short_search_terms(normalized_text: &str) -> Option<Vec<String>> {
-    let scalars = normalized_text.chars().collect::<Vec<_>>();
+    let scalars = normalized_text
+        .chars()
+        .take(SHORT_SEARCH_MAX_SCALARS + 1)
+        .collect::<Vec<_>>();
     if scalars.len() > SHORT_SEARCH_MAX_SCALARS {
         return None;
     }
@@ -4677,80 +4680,91 @@ where
             image: usize::try_from(image).map_err(|error| error.to_string())?,
         })
     };
-    let single_tab_first_page = cursor.is_none()
-        && from == "clips"
-        && query.text.is_empty()
-        && query.source_apps.is_empty()
-        && query.collection == CollectionScope::Any {}
-        && query.permanent.is_none();
-    let (total_count, global_counts) =
-        if single_tab_first_page && query.pinned.is_none() && query.kinds.is_empty() {
-            // 无筛选首页直接复用索引覆盖全局聚合查询，同时得到 total_count 与 global_counts。
-            let counts = query_global_counts(connection)?;
-            let total = u64::try_from(counts.all).map_err(|error| error.to_string())?;
-            after_count();
-            (total, Some(counts))
-        } else if single_tab_first_page && query.pinned == Some(true) && query.kinds.is_empty() {
-            // 「已固定」首页直接复用 global_counts.pinned，避免重复计数查询。
-            let counts = query_global_counts(connection)?;
-            let total = u64::try_from(counts.pinned).map_err(|error| error.to_string())?;
-            after_count();
-            (total, Some(counts))
-        } else if single_tab_first_page
-            && query.pinned.is_none()
-            && query.kinds.len() == 1
-            && query.kinds[0] == "image"
+    let global_counts = cursor
+        .is_none()
+        .then(|| query_global_counts(connection))
+        .transpose()?;
+    let search = !query.text.is_empty();
+    let tab_count = global_counts.as_ref().and_then(|counts| {
+        if search
+            || !query.source_apps.is_empty()
+            || query.collection != (CollectionScope::Any {})
+            || query.permanent.is_some()
         {
-            // 「图片」首页直接复用 global_counts.image，避免重复计数查询。
-            let counts = query_global_counts(connection)?;
-            let total = u64::try_from(counts.image).map_err(|error| error.to_string())?;
-            after_count();
-            (total, Some(counts))
-        } else {
-            let count_sql = format!("SELECT COUNT(*) FROM {from} WHERE {predicate}");
-            let total_count = connection
-                .query_row(&count_sql, params_from_iter(parameters.iter()), |row| {
-                    row.get::<_, i64>(0)
-                })
-                .map_err(|error| error.to_string())?;
-            let total_count = u64::try_from(total_count).map_err(|error| error.to_string())?;
-            after_count();
-            let global_counts = if cursor.is_none() {
-                Some(query_global_counts(connection)?)
-            } else {
-                None
-            };
-            (total_count, global_counts)
-        };
+            return None;
+        }
+        match (query.pinned, query.kinds.as_slice()) {
+            (None, []) => Some(counts.all),
+            (Some(true), []) => Some(counts.pinned),
+            (None, [kind]) if kind == "image" => Some(counts.image),
+            _ => None,
+        }
+    });
+    let mut total_count = if search {
+        // 搜索结果和总数由下方同一条语句返回。
+        0
+    } else if let Some(count) = tab_count {
+        u64::try_from(count).map_err(|error| error.to_string())?
+    } else {
+        connection
+            .query_row(
+                &format!("SELECT COUNT(*) FROM {from} WHERE {predicate}"),
+                params_from_iter(parameters.iter()),
+                |row| row.get::<_, u64>(0),
+            )
+            .map_err(|error| error.to_string())?
+    };
+    after_count();
 
-    let mut list_predicate = predicate;
     let mut list_parameters = parameters;
-    if let Some((copied_at, id)) = cursor {
-        list_predicate
-            .push_str(" AND (clips.copied_at < ? OR (clips.copied_at = ? AND clips.id < ?))");
-        list_parameters.push(Value::Text(copied_at.clone()));
+    let boundary = if let Some((copied_at, id)) = cursor {
         list_parameters.push(Value::Text(copied_at));
         list_parameters.push(Value::Text(id));
-    }
+        " AND (copied_at, id) < (?, ?)"
+    } else {
+        ""
+    };
     list_parameters.push(Value::Integer(i64::from(query.limit) + 1));
-    let summary_columns = history_summary_columns(!query.text.is_empty());
-    let list_sql = format!(
-        "SELECT {summary_columns}
-         FROM {from}
-         WHERE {list_predicate}
-         ORDER BY clips.copied_at DESC, clips.id DESC LIMIT ?"
-    );
+    let summary_columns = history_summary_columns(search);
+    let list_sql = if search {
+        // 只暂存排序键，长文本短词回退和 FTS 匹配各执行一次。即使游标后已无行，
+        // LEFT JOIN 仍返回整次查询的命中数，正文和 OCR 只读取当前页。
+        format!(
+            "WITH matches AS MATERIALIZED (
+                 SELECT clips.id, clips.copied_at FROM {from} WHERE {predicate}
+             )
+             SELECT {summary_columns}, stats.total_hits
+             FROM (SELECT COUNT(*) AS total_hits FROM matches) AS stats
+             LEFT JOIN (
+                 SELECT id, copied_at FROM matches WHERE 1 = 1{boundary}
+                 ORDER BY copied_at DESC, id DESC LIMIT ?
+             ) AS page ON 1
+             LEFT JOIN clips ON clips.id = page.id
+             ORDER BY page.copied_at DESC, page.id DESC"
+        )
+    } else {
+        format!(
+            "SELECT {summary_columns} FROM {from} WHERE {predicate}{boundary}
+             ORDER BY clips.copied_at DESC, clips.id DESC LIMIT ?"
+        )
+    };
     let mut statement = connection
         .prepare(&list_sql)
         .map_err(|error| error.to_string())?;
-    let mut items = statement
-        .query_map(
-            params_from_iter(list_parameters.iter()),
-            history_item_from_row,
-        )
-        .map_err(|error| error.to_string())?
-        .collect::<Result<Vec<_>, _>>()
+    let mut rows = statement
+        .query(params_from_iter(list_parameters.iter()))
         .map_err(|error| error.to_string())?;
+    let mut items = Vec::new();
+    while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+        if search && items.is_empty() {
+            total_count = row.get("total_hits").map_err(|error| error.to_string())?;
+            if matches!(row.get_ref(0), Ok(rusqlite::types::ValueRef::Null)) {
+                break;
+            }
+        }
+        items.push(history_item_from_row(row).map_err(|error| error.to_string())?);
+    }
+    drop(rows);
     drop(statement);
     let limit = query.limit as usize;
     let has_more = items.len() > limit;
@@ -15285,6 +15299,55 @@ mod tests {
         assert_eq!(second.total_count, 2);
         assert_eq!(second.items.len(), 1);
         assert_ne!(first.items[0].id, second.items[0].id);
+    }
+
+    #[test]
+    fn search_counts_survive_tied_timestamps_filters_and_empty_cursor_pages() {
+        let mut database = Connection::open_in_memory().unwrap();
+        let same_time = "2026-07-02T00:00:00.000Z";
+        let items = ["a", "b", "c", "d"]
+            .into_iter()
+            .map(|id| {
+                let mut item = text_item(id, same_time);
+                item.content = format!(
+                    "{}星河 alpha",
+                    if id == "a" {
+                        "长".repeat(600)
+                    } else {
+                        String::new()
+                    }
+                );
+                item.pinned = id != "b";
+                item.source_app = if id == "c" { "Other" } else { "Editor" }.into();
+                item
+            })
+            .collect();
+        apply_history_mutation(&mut database, mutation(items, CapacityPolicy::default())).unwrap();
+        for text in ["星", "星河", "alpha", "星 alpha"] {
+            let mut query = HistoryQuery {
+                limit: 1,
+                pinned: Some(true),
+                source_apps: vec!["Editor".into()],
+                ..history_query(text)
+            };
+            let first = query_history(&database, query.clone()).unwrap();
+            assert_eq!(first.items[0].id, "d");
+            assert_eq!(first.total_count, 2);
+            assert_eq!(first.global_counts.unwrap().all, 4);
+            query.cursor = first.next_cursor;
+            let second = query_history(&database, query.clone()).unwrap();
+            assert_eq!(second.items[0].id, "a");
+            assert_eq!(second.total_count, 2);
+            assert!(second.next_cursor.is_none() && second.global_counts.is_none());
+            query.cursor = Some(encode_cursor(&second.items[0]).unwrap());
+            let empty = query_history(&database, query).unwrap();
+            assert_eq!(empty.total_count, 2);
+            assert!(empty.items.is_empty() && empty.next_cursor.is_none());
+        }
+        let missing = query_history(&database, history_query("不存在")).unwrap();
+        assert_eq!(missing.total_count, 0);
+        assert!(missing.items.is_empty());
+        assert_eq!(missing.global_counts.unwrap().all, 4);
     }
 
     #[test]
