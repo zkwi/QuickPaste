@@ -14,7 +14,7 @@
 - `main` 上的目标修改已评审，工作区只包含本次发布内容。
 - `CHANGELOG.md` 中的 `Unreleased` 已归入目标版本和日期。
 - `package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 使用相同版本。
-- `README.md` 与 `README.en.md` 互相链接，并指向与包版本一致的正式 GitHub Release URL。
+- `README.md` 与 `README.en.md` 互相链接。同步更新两份文档中的版本页、Windows 安装包和绿色版 ZIP 直链，标签与两个文件名均使用本次版本号。运行 `npm run check:versions` 核对。
 - 已选定公开源码许可证，或明确以 `UNLICENSED`/保留全部权利方式公开源码；未选择许可证时不得对外宣称开源。
 - `SECURITY.md` 已提供真实、可验证的私密漏洞报告渠道和响应时间。
 - 更新界面和 GitHub Release 只突出版本、功能与 SHA-256 完整性校验，不把代码签名状态作为面向用户的重点提示。
@@ -136,7 +136,7 @@ node scripts/acceptance/acceptance.mjs validate-result --file '<run-root>\result
 - 推送、合并、版本标签和上传产物必须由维护者明确发起。
 - 先验证候选产物与隐私扫描，再创建不可变版本标签；标签应指向产生该产物的提交。
 - 不提交 `dist`、`target`、`output`、日志、数据库、WAL/SHM 或签名材料。
-- 发布后从下载入口重新获取安装包，再次核对 SHA-256、大小和版本，避免上传过程选错文件。
+- 发布后从 README 中的直链重新获取安装包和绿色版，核对 SHA-256、大小和版本，并确认仓库主页的 `/releases/latest` 指向最新正式版。
 
 ## 7. GitHub Actions 异步复核
 

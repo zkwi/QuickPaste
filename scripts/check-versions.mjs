@@ -115,14 +115,20 @@ export function validateProjectMetadata(metadata) {
 
   const readme = metadata.readme ?? ''
   const readmeEnglish = metadata.readmeEnglish ?? ''
-  const expectedReleaseUrl = `https://github.com/zkwi/QuickPaste/releases/tag/v${expectedVersion}`
+  const releases = 'https://github.com/zkwi/QuickPaste/releases'
+  const expectedReleaseUrl = `${releases}/tag/v${expectedVersion}`
   if (!readme.includes('(README.en.md)')) issues.push('README.md 必须链接 README.en.md')
   if (!readmeEnglish.includes('(README.md)')) issues.push('README.en.md 必须链接 README.md')
-  if (!readme.includes(expectedReleaseUrl)) {
-    issues.push(`README.md 必须指向当前版本 Release：${expectedReleaseUrl}`)
-  }
-  if (!readmeEnglish.includes(expectedReleaseUrl)) {
-    issues.push(`README.en.md 必须指向当前版本 Release：${expectedReleaseUrl}`)
+  for (const [file, content] of [['README.md', readme], ['README.en.md', readmeEnglish]]) {
+    if (!content.includes(`](${expectedReleaseUrl})`)) {
+      issues.push(`${file} 必须指向当前版本 Release：${expectedReleaseUrl}`)
+    }
+    for (const suffix of ['setup.exe', 'portable.zip']) {
+      const asset = `QuickPaste_${expectedVersion}_x64-${suffix}`
+      if (!content.includes(`](${releases}/download/v${expectedVersion}/${asset})`)) {
+        issues.push(`${file} 缺少当前版本下载链接：${asset}`)
+      }
+    }
   }
 
   if (metadata.packageJson.private !== true) issues.push('package.json 必须保持 private = true')

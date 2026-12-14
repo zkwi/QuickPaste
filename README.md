@@ -1,29 +1,42 @@
-[English](README.en.md) | 简体中文
+# QuickPaste 闪电剪贴板 · Windows 剪贴板管理器
 
-# QuickPaste（闪电剪贴板）
+在 Windows 10 或 Windows 11 上按 `Ctrl + Shift + V`，就能用关键词、拼音首字母或图片里的文字搜索剪贴板历史记录。选中后按 `Enter`，把文本、富文本、图片或文件粘贴回原来的输入窗口。
 
-QuickPaste 是一款面向 Windows 10/11 x64 的本地优先剪贴板历史工具。按下 `Ctrl + Shift + V`，即可在当前输入位置附近搜索历史并粘贴文本、富文本、图片或文件。
+QuickPaste 在本机保存历史，使用 Windows 本地 OCR 识别图片文字。无需账号，没有云同步或遥测。
 
-当前版本：[v0.29.0](https://github.com/zkwi/QuickPaste/releases/tag/v0.29.0) · [更新记录](CHANGELOG.md)
+[English guide](README.en.md) · [常用快捷键](#常用快捷键) · [数据迁移](#安装与数据) · [隐私与安全](#隐私与安全)
+
+## 下载 QuickPaste（Windows x64）
+
+| 下载 | 使用方式 |
+| --- | --- |
+| [Windows 安装包（EXE）](https://github.com/zkwi/QuickPaste/releases/download/v0.29.0/QuickPaste_0.29.0_x64-setup.exe) | 适合日常使用或覆盖升级，安装到当前用户目录。 |
+| [免安装绿色版（ZIP）](https://github.com/zkwi/QuickPaste/releases/download/v0.29.0/QuickPaste_0.29.0_x64-portable.zip) | 解压到可写目录，运行 `QuickPaste.exe`。历史保存在旁边的 `data` 文件夹。 |
+
+[v0.29.0 发布说明与 SHA-256 校验值](https://github.com/zkwi/QuickPaste/releases/tag/v0.29.0) · [更新记录](CHANGELOG.md)
 
 ## 快速开始
 
-1. 从 [v0.29.0 Release](https://github.com/zkwi/QuickPaste/releases/tag/v0.29.0) 下载 Windows x64 NSIS 安装包或绿色版 ZIP。
-2. 运行安装包，或把绿色版解压到可写目录后启动 `QuickPaste.exe`。
-3. 正常复制文本、富文本、图片或文件。
-4. 在目标输入框中按 `Ctrl + Shift + V`，输入关键词、拼音或来源，选择记录后按 `Enter` 粘贴。
+1. 启动 QuickPaste，复制「会议纪要」，再复制另一段文字。
+2. 在目标输入框按 `Ctrl + Shift + V`，输入 `hyjy` 或 `huiyijiyao`，就能找到先前的「会议纪要」。
+3. 按 `Space` 预览，按 `Enter` 粘贴。复制的是富文本时，用 `Shift + Enter` 可以只粘贴纯文本。
 
 首次启动会提供可跳过的快捷粘贴练习。关闭主窗口后，QuickPaste 默认留在系统托盘继续记录。
 
-## 界面预览
+## 如何搜索剪贴板历史记录
 
-### 快速面板
+| 想找的内容 | 在快速面板中操作 |
+| --- | --- |
+| 从某个应用复制的文字 | 输入 `@`，选中来源应用，再输入关键词。 |
+| 截图中的文字 | 复制图片，等本地 OCR 完成后，直接搜索图中的文字。 |
+| 保存过的常用回复或代码 | 输入 `;` 或 `；` 只看永久片段，再输入关键词缩小范围。 |
+| 复制过的文件 | 搜索文件名。记录只保存路径与元数据，移动或删除原文件后可能无法粘贴。 |
 
-![闪电剪贴板快速面板](docs/product-preview/quick-panel.png)
+![QuickPaste 快速面板可按文字、拼音和来源应用搜索历史，并按文本、代码、链接或图片筛选](docs/product-preview/quick-panel.png)
 
-### 设置页面
+### 设置快捷键和历史保留期限
 
-![闪电剪贴板设置页面](docs/product-preview/settings.png)
+![闪电剪贴板设置页显示唤起快捷键、开机启动、界面语言、历史保留期限和屏幕捕获保护](docs/product-preview/settings.png)
 
 ## 核心能力
 
@@ -31,7 +44,6 @@ QuickPaste 是一款面向 Windows 10/11 x64 的本地优先剪贴板历史工�
 
 - 使用 SQLite FTS5 搜索正文、中文子串、拼音/首字母、OCR、文件名和来源应用。
 - 支持文本、代码、链接、图片、文件、集合和固定状态组合筛选。
-- 输入 `@` 选择来源应用；输入 `;` 或 `；` 只看永久片段。
 - 结果按稳定游标分页，大正文、原图、HTML 和 RTF 只在预览或粘贴时加载。
 
 ### 原生格式
@@ -77,10 +89,12 @@ QuickPaste 是一款面向 Windows 10/11 x64 的本地优先剪贴板历史工�
 | 打开快速面板 | `Ctrl + Shift + V`（可在设置中修改） |
 | 移动选择 | `↑` / `↓`，`Page Up` / `Page Down` |
 | 粘贴当前记录 | `Enter` 或双击 |
+| 将富文本粘贴为纯文本 | `Shift + Enter` |
 | 直接粘贴第 1–10 条 | `Alt + 1…0` 或 `Ctrl + 1…0` |
 | 预览或关闭预览 | `Space` |
 | 仅复制当前记录 | `Ctrl + C`（搜索框没有选中文字时） |
 | 快速面板删除当前记录 | 空搜索框或列表中按 `Delete`，搜索时可用 `Shift + Delete` |
+| 撤销单条删除 | 出现撤销提示时按 `Ctrl + Z` |
 | 聚焦快速搜索 | `Ctrl + K` |
 | 打开管理页 | `Ctrl + L` |
 | 暂停或恢复记录 | `Ctrl + P` |
@@ -92,12 +106,22 @@ QuickPaste 是一款面向 Windows 10/11 x64 的本地优先剪贴板历史工�
 
 ## 安装与数据
 
+### 需要打开 Windows 自带的剪贴板历史记录吗？
+
+不需要。QuickPaste 在运行且启用记录时独立监听系统剪贴板，不会导入 `Win + V` 列表中的旧记录。
+
+### 安装版和绿色版有什么区别？
+
 - **系统要求：** Windows 10/11 x64 与 Microsoft Edge WebView2 Runtime。
 - **安装版：** NSIS 只安装到当前用户范围，不请求把主程序永久提升为管理员。
 - **绿色版：** 解压到当前用户可写目录后运行，首次启动会创建同级 `data` 目录。
-- **历史文件：** `data\history.sqlite3`，运行期间可能同时存在 SQLite 的 `-wal` 和 `-shm` 文件。
-- **迁移：** 完全退出 QuickPaste 后复制整个 `data` 目录。该目录包含历史、集合、永久片段和 OCR 数据；主题、语言、快捷键等偏好保存在同目录的 `settings.json`，Windows 开机启动仍按各台机器配置。
 - **WebView2：** 安装器使用在线 Bootstrapper；目标机器缺少 Runtime 时需要访问 Microsoft 下载服务，当前不声明离线安装支持。
+
+### 剪贴板历史保存在哪里，换电脑怎么迁移？
+
+两个版本都使用 `QuickPaste.exe` 同级的 `data` 目录。`history.sqlite3` 保存历史、集合、永久片段和 OCR 结果，运行时还可能有 `-wal` 和 `-shm` 文件。`settings.json` 保存主题、语言和快捷键。
+
+在两台电脑上从托盘退出 QuickPaste。目标位置已有历史时请先备份，再把完整的 `data` 目录复制到新电脑的程序目录。开机启动需要在新电脑上单独设置。
 
 ## 隐私与安全
 
@@ -148,9 +172,8 @@ npm run build:windows
 - [测试策略](docs/testing.md)
 - [质量与缺陷闭环](docs/quality.md)
 - [贡献指南](CONTRIBUTING.md)
-- [v0.24.1 发布说明](docs/releases/v0.24.1.md)
-- [v0.25.0 发布说明](docs/releases/v0.25.0.md)
-- [v0.26.0 发布说明](docs/releases/v0.26.0.md)
+- [历次版本和下载](https://github.com/zkwi/QuickPaste/releases)
+- [发布验证记录](docs/releases/)
 - [第三方声明](THIRD_PARTY_NOTICES.md)
 
 ## 许可证

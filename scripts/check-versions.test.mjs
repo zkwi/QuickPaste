@@ -10,6 +10,11 @@ const RUST_CACHE_ACTION = 'Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110
 const RUST_AUDIT_ACTION = 'rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998'
 
 function validMetadata() {
+  const releaseLinks = [
+    '[v0.1.0](https://github.com/zkwi/QuickPaste/releases/tag/v0.1.0)',
+    '[EXE](https://github.com/zkwi/QuickPaste/releases/download/v0.1.0/QuickPaste_0.1.0_x64-setup.exe)',
+    '[ZIP](https://github.com/zkwi/QuickPaste/releases/download/v0.1.0/QuickPaste_0.1.0_x64-portable.zip)',
+  ].join('\n')
   return {
     packageJson: {
       name: 'quickpaste',
@@ -79,14 +84,8 @@ function validMetadata() {
       'https://github.com/zkwi/QuickPaste/releases/download/',
       'QuickPaste_{version}_x64-setup.exe',
     ].join('\n'),
-    readme: [
-      '[English](README.en.md) | 简体中文',
-      '[v0.1.0](https://github.com/zkwi/QuickPaste/releases/tag/v0.1.0)',
-    ].join('\n'),
-    readmeEnglish: [
-      'English | [简体中文](README.md)',
-      '[v0.1.0](https://github.com/zkwi/QuickPaste/releases/tag/v0.1.0)',
-    ].join('\n'),
+    readme: `[English](README.en.md)\n${releaseLinks}`,
+    readmeEnglish: `[简体中文](README.md)\n${releaseLinks}`,
   }
 }
 
@@ -130,14 +129,24 @@ test('validateProjectMetadata catches version and toolchain drift', () => {
 
 test('validateProjectMetadata keeps bilingual README links and release versions synchronized', () => {
   const metadata = validMetadata()
-  metadata.readme = '简体中文\n[v0.0.9](https://github.com/zkwi/QuickPaste/releases/tag/v0.0.9)'
-  metadata.readmeEnglish = 'English\n[v0.0.9](https://github.com/zkwi/QuickPaste/releases/tag/v0.0.9)'
+  metadata.readme = metadata.readme.replace('(README.en.md)', '').replace('/tag/v0.1.0', '/tag/v0.1.01')
+  metadata.readmeEnglish = metadata.readmeEnglish.replace('(README.md)', '').replace('/tag/v0.1.0', '/tag/v0.0.9')
 
   assert.deepEqual(validateProjectMetadata(metadata), [
     'README.md 必须链接 README.en.md',
     'README.en.md 必须链接 README.md',
     'README.md 必须指向当前版本 Release：https://github.com/zkwi/QuickPaste/releases/tag/v0.1.0',
     'README.en.md 必须指向当前版本 Release：https://github.com/zkwi/QuickPaste/releases/tag/v0.1.0',
+  ])
+})
+
+test('validateProjectMetadata checks both direct download links against the tag and asset names', () => {
+  const metadata = validMetadata()
+  metadata.readme = metadata.readme.replace('download/v0.1.0/', 'download/v0.0.9/')
+  metadata.readmeEnglish = metadata.readmeEnglish.replace('0.1.0_x64-portable.zip', '0.0.9_x64-portable.zip')
+  assert.deepEqual(validateProjectMetadata(metadata), [
+    'README.md 缺少当前版本下载链接：QuickPaste_0.1.0_x64-setup.exe',
+    'README.en.md 缺少当前版本下载链接：QuickPaste_0.1.0_x64-portable.zip',
   ])
 })
 

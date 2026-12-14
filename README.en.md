@@ -1,29 +1,43 @@
-English | [简体中文](README.md)
+# QuickPaste · Windows Clipboard Manager
 
-# QuickPaste
+Press `Ctrl + Shift + V` on Windows 10 or 11 to search your clipboard history by keyword, Chinese pinyin or text inside an image. Select a result and press `Enter` to paste text, rich text, images or files back into the app you were using.
 
-QuickPaste is a local-first clipboard history tool for Windows 10/11 x64. Press `Ctrl + Shift + V` to search your history near the active input and paste text, rich text, images, or files.
+QuickPaste stores history on your PC and uses Windows OCR to recognize text locally. Both the installer and the portable app work without an account, cloud sync or telemetry.
 
-Current release: [v0.29.0](https://github.com/zkwi/QuickPaste/releases/tag/v0.29.0) · [Changelog](CHANGELOG.md)
+[简体中文](README.md) · [Keyboard shortcuts](#keyboard-shortcuts) · [Moving your data](#installation-and-data) · [Privacy](#privacy-and-security)
+
+## Download QuickPaste for Windows x64
+
+| Download | Getting started |
+| --- | --- |
+| [Windows installer (EXE)](https://github.com/zkwi/QuickPaste/releases/download/v0.29.0/QuickPaste_0.29.0_x64-setup.exe) | Install or upgrade for the current Windows user. |
+| [Portable ZIP](https://github.com/zkwi/QuickPaste/releases/download/v0.29.0/QuickPaste_0.29.0_x64-portable.zip) | Extract to a writable folder and run `QuickPaste.exe`. History lives in the adjacent `data` folder. |
+
+[v0.29.0 release notes and SHA-256 checksums](https://github.com/zkwi/QuickPaste/releases/tag/v0.29.0) · [Changelog](CHANGELOG.md)
 
 ## Quick Start
 
-1. Download the Windows x64 NSIS installer or portable ZIP from the [v0.29.0 Release](https://github.com/zkwi/QuickPaste/releases/tag/v0.29.0).
-2. Run the installer, or extract the portable build to a writable folder and launch `QuickPaste.exe`.
-3. Copy text, rich text, an image, or one or more files as usual.
-4. In the target input, press `Ctrl + Shift + V`, search by text, pinyin, or source, select an item, and press `Enter` to paste.
+1. Start QuickPaste, copy “meeting notes”, then copy something else.
+2. Put the cursor where you want to paste, press `Ctrl + Shift + V` and type `meeting` to find the earlier entry.
+3. Press `Space` to preview or `Enter` to paste. To paste rich text without formatting, use `Shift + Enter`.
 
 The first launch offers an optional quick-paste exercise. Closing the main window leaves QuickPaste in the system tray by default so it can keep recording.
 
-## Screenshots
+## How to search clipboard history
 
-### Quick Panel
+| Find | What to type or do |
+| --- | --- |
+| Text copied from a specific app | Type `@`, select a source app, then enter your keywords. |
+| Text in a screenshot | Copy the image, wait for local OCR to finish, then search for words in the image. |
+| A saved reply or code snippet | Start with `;` or `；` to search permanent snippets only. |
+| A file you copied | Search by filename. File history stores paths and metadata, so the original file must still be there. |
+| Chinese text using a Latin keyboard | Type `hyjy` or `huiyijiyao` to find `会议纪要` using pinyin initials or full pinyin. |
 
-![QuickPaste quick panel](docs/product-preview/quick-panel.png)
+![QuickPaste clipboard history with source apps, a search box and filters for text, code, links and images](docs/product-preview/quick-panel.png)
 
-### Settings
+### Customize the shortcut and history retention
 
-![QuickPaste settings](docs/product-preview/settings.png)
+![QuickPaste settings for the global shortcut, startup, language, retention and screen capture protection](docs/product-preview/settings.png)
 
 ## Core Capabilities
 
@@ -31,7 +45,6 @@ The first launch offers an optional quick-paste exercise. Closing the main windo
 
 - Search content, Chinese substrings, pinyin/initials, OCR text, filenames, and source applications through SQLite FTS5.
 - Combine text, code, link, image, file, collection, and pinned-state filters.
-- Type `@` to choose a source application; type `;` or `；` to show permanent snippets only.
 - Results use stable cursor pagination. Large bodies, original images, HTML, and RTF load only for preview or paste.
 
 ### Native Formats
@@ -77,10 +90,12 @@ The first launch offers an optional quick-paste exercise. Closing the main windo
 | Open the quick panel | `Ctrl + Shift + V` (customizable in Settings) |
 | Move selection | `↑` / `↓`, `Page Up` / `Page Down` |
 | Paste the selected item | `Enter` or double-click |
+| Paste rich text as plain text | `Shift + Enter` |
 | Paste item 1–10 directly | `Alt + 1…0` or `Ctrl + 1…0` |
 | Open or close preview | `Space` |
 | Copy the selected item | `Ctrl + C` (when no search text is selected) |
 | Delete the selected quick-panel item | `Delete` in the list or empty search box, or `Shift + Delete` while searching |
+| Undo a single deletion | `Ctrl + Z` while the undo prompt is visible |
 | Focus quick search | `Ctrl + K` |
 | Open the manager | `Ctrl + L` |
 | Pause or resume capture | `Ctrl + P` |
@@ -92,12 +107,22 @@ Keyboard handling protects active IME composition. The shortcut recorder also wa
 
 ## Installation and Data
 
+### Do I need to enable Windows clipboard history?
+
+No. QuickPaste listens for clipboard changes while it is running and recording. It does not import entries from the `Win + V` history list.
+
+### Should I use the installer or the portable version?
+
 - **System requirements:** Windows 10/11 x64 and Microsoft Edge WebView2 Runtime.
 - **Installed build:** NSIS installs for the current user only and does not keep the main application elevated.
 - **Portable build:** Extract to a user-writable folder and run it. The first launch creates a sibling `data` folder.
-- **History file:** `data\history.sqlite3`; SQLite `-wal` and `-shm` files may also exist while QuickPaste is running.
-- **Migration:** Fully exit QuickPaste, then copy the entire `data` folder. It contains history, collections, permanent snippets, and OCR data. The same folder contains `settings.json` for preferences such as theme, language, and shortcut. Windows startup registration is configured per machine.
 - **WebView2:** The installer uses the online Bootstrapper. A machine without the Runtime needs access to Microsoft's download service; offline installation is not currently a supported claim.
+
+### Where is clipboard history stored and how do I move it to another PC?
+
+Both builds use the `data` folder beside `QuickPaste.exe`. The `history.sqlite3` database holds history, collections, permanent snippets and OCR results. SQLite may also create `-wal` and `-shm` files while running. The `settings.json` file stores your theme, language and shortcut.
+
+Quit QuickPaste from the system tray on both PCs. Back up any existing history at the destination, then copy the entire `data` folder into the application folder on the other PC. Configure launch at startup separately on each PC.
 
 ## Privacy and Security
 
@@ -148,9 +173,8 @@ Further reading:
 - [Testing strategy](docs/testing.md)
 - [Quality and defect lifecycle](docs/quality.md)
 - [Contributing guide](CONTRIBUTING.md)
-- [v0.24.1 release notes](docs/releases/v0.24.1.md)
-- [v0.25.0 release notes](docs/releases/v0.25.0.md)
-- [v0.26.0 release notes](docs/releases/v0.26.0.md)
+- [All releases and downloads](https://github.com/zkwi/QuickPaste/releases)
+- [Release verification records](docs/releases/)
 - [Third-party notices](THIRD_PARTY_NOTICES.md)
 
 ## License
